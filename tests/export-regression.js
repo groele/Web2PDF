@@ -230,5 +230,33 @@ async (page) => {
   check('long page export matches the selected row', state.capture?.height === 80 && state.capture?.bottom?.[1] > 150, state);
   check('long page clones fewer nodes than the document', state.trace?.cloneNodes > 0 && state.trace.cloneNodes < state.live / 5, state);
 
+  await setup('<style>body{margin:0}article{margin:80px;width:200px;height:120px;background:rgb(0,200,0)}</style><article id="box">Box</article>');
+  await pick('#box');
+  const beforeDrag = await page.locator('#wos-region-adjuster').boundingBox();
+  const handle = await page.locator('.wos-region-handle.right').boundingBox();
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(handle.x + 70, handle.y + handle.height / 2, { steps: 6 });
+  await page.mouse.up();
+  const afterDrag = await page.locator('#wos-region-adjuster').boundingBox();
+  check('dragging a handle resizes the selection', afterDrag.width > beforeDrag.width + 40, { before: beforeDrag.width, after: afterDrag.width });
+
+  const filler = Array.from({ length: 500 }, (_, i) => `<p style="height:12px">row ${i}</p>`).join('');
+  await setup(`<style>body{margin:0}p{margin:0}</style><div id="host"></div>${filler}`);
+  await page.evaluate(() => {
+    const shadow = document.querySelector('#host').attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<section style="width:120px;height:60px;background:rgb(0,200,0)">Inside</section>';
+    window.__WOS_EXPORT_TRACE__ = {};
+  });
+  const shadowPoint = await page.evaluate(() => {
+    const box = document.querySelector('#host').shadowRoot.querySelector('section').getBoundingClientRect();
+    return { x: box.left + 16, y: box.top + 16 };
+  });
+  await page.evaluate(opts => window.message({ action: 'start_picker', options: opts }, null, () => {}), options);
+  await page.mouse.click(shadowPoint.x, shadowPoint.y);
+  await exportNow();
+  state = await page.evaluate(() => window.capture);
+  check('shadow content remains in a large-page capture', state?.height === 120 && state?.bottom?.[1] > 150 && state?.bottom?.[0] < 40, state);
+
   return { passed: results.filter(r => r.pass).length, total: results.length, results };
 }

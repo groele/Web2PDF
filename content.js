@@ -877,6 +877,10 @@
     if (!element || element === document.documentElement || element === document.head || element === document.body) return false;
     const tag = element.tagName;
     if (tag === 'STYLE' || tag === 'LINK' || tag === 'BASE') return false;
+    // Shadow trees are not in the light-DOM keep set. Dropping them blanks
+    // the component that was actually selected.
+    const root = element.getRootNode?.();
+    if (root && root !== document) return false;
     return !keepSet.has(element);
   }
 
@@ -1446,6 +1450,8 @@
       event.preventDefault();
       pointerX = event.clientX;
       pointerY = event.clientY;
+      // The edge autoscroll loop only moves the box near the viewport edge.
+      scheduleSelectionRender();
     };
 
     const startDrag = (event) => {
