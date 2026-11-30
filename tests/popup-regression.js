@@ -9,7 +9,7 @@ async (browserPage) => {
     await page.addInitScript(() => {
       window.sent = [];
       window.chrome = {
-        runtime:{getManifest:()=>({version:'4.0.0'})},
+        runtime:{getManifest:()=>({version:'4.1.0'})},
         storage:{local:{
           get:async()=>JSON.parse(sessionStorage.getItem('prefs') || '{}'),
           set:async values=>sessionStorage.setItem('prefs',JSON.stringify(values))
@@ -18,7 +18,7 @@ async (browserPage) => {
           query:async()=>[{id:1,title:'Research article',url:'https://example.org/article'}],
           sendMessage:async(id,msg)=>{
             window.sent.push(msg);
-            if (msg.action === 'check_status') return {version:window.stale ? '3.5.0' : '4.0.0'};
+            if (msg.action === 'check_status') return {version:window.stale ? '3.5.0' : '4.1.0'};
             if (window.launchError) throw new Error('Test connection failed');
             return {success:true};
           }

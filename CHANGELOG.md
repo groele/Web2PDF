@@ -1,5 +1,17 @@
 # Changelog
 
+## v4.1.0 - 2026-11-30
+
+### Performance
+- Load html2canvas and jsPDF on the first export instead of parsing them on every Web of Science or Clarivate page.
+- Clone only the subtree that intersects a rectangular selection, while keeping document styles and ancestor boxes.
+- Probe modern CSS colors from readable rules and computed values, and locate compact Web of Science action groups with one text walk.
+- Record only non-zero scroll positions while capture is frozen, and coalesce selection pointer movement onto one frame.
+- Copy A4 page slices without high-quality resampling. Saved preferences and output formats are unchanged.
+
+### Validation
+- See docs/reviews/v4.1-performance.md for the measurement method and docs/releases/v4.1.0.md for the release scope.
+
 ## v4.0.0 - 2026-09-14
 
 ### Fixed

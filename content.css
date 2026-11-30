@@ -1,4 +1,4 @@
-/* 学术 PDF 导出助手 - Content CSS (v3.6.0) */
+/* 学术 PDF 导出助手 - Content CSS (v4.1.0) */
 
 /* --- 浮动操作胶囊 (Floating Widget) --- */
 #wos-pdf-floating-widget {
@@ -157,7 +157,6 @@
 
   pointer-events: none;
   transition: opacity 0.15s ease;
-  will-change: top, left, width, height;
 }
 
 .wos-mask-panel.top { top: 0; left: 0; width: 100vw; height: 0; }
@@ -245,7 +244,6 @@
   background: rgba(37, 99, 235, 0.08);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), 0 8px 24px rgba(37, 99, 235, 0.25);
   transition: none !important;
-  will-change: top, left, width, height;
 }
 
 #wos-export-target-marker[hidden] {
@@ -294,7 +292,6 @@
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), 0 10px 34px rgba(37, 99, 235, 0.28);
   pointer-events: none;
   user-select: none;
-  will-change: top, left, width, height;
 }
 
 /* 选框内部平移层 */

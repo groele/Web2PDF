@@ -1,9 +1,9 @@
 /**
- * 网页区域 PDF 导出器 - Content Script (v4.0.0)
+ * 网页区域 PDF 导出器 - Content Script (v4.1.0)
  */
 
 (function () {
-  const CONTENT_VERSION = '4.0.0';
+  const CONTENT_VERSION = '4.1.0';
   if (window.__WOS_PDF_EXPORTER_INITIALIZED__) return;
   window.__WOS_PDF_EXPORTER_INITIALIZED__ = true;
   window.__WOS_PDF_EXPORTER_VERSION__ = CONTENT_VERSION;
@@ -24,22 +24,13 @@
 
   // 从 storage 读取用户偏好
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(['wos_export_mode', 'wos_resolution_scale', 'wos_lossless_png'], (res) => {
-      if (res) {
-        if (res.wos_export_mode) currentExportMode = res.wos_export_mode;
-        if (res.wos_resolution_scale) currentResolutionScale = parseFloat(res.wos_resolution_scale);
-        if (res.wos_lossless_png !== undefined) currentLosslessPng = !!res.wos_lossless_png;
-        updateFloatingBadge();
-      }
-    });
-  }
-
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(['wos_output_format'], (res) => {
-      if (res?.wos_output_format && ['pdf', 'png', 'jpeg'].includes(res.wos_output_format)) {
-        currentOutputFormat = res.wos_output_format;
-        updateFloatingBadge();
-      }
+    chrome.storage.local.get(['wos_export_mode', 'wos_resolution_scale', 'wos_lossless_png', 'wos_output_format'], (res) => {
+      if (!res) return;
+      if (res.wos_export_mode) currentExportMode = res.wos_export_mode;
+      if (res.wos_resolution_scale) currentResolutionScale = parseFloat(res.wos_resolution_scale);
+      if (res.wos_lossless_png !== undefined) currentLosslessPng = !!res.wos_lossless_png;
+      if (res.wos_output_format && ['pdf', 'png', 'jpeg'].includes(res.wos_output_format)) currentOutputFormat = res.wos_output_format;
+      updateFloatingBadge();
     });
   }
 
@@ -49,12 +40,26 @@
     return null;
   }
 
+  function enginesReady(outputFormat) {
+    if (typeof html2canvas !== 'function') return false;
+    return outputFormat !== 'pdf' || !!getJsPdfInstance();
+  }
+
+  function ensureEngines(outputFormat) {
+    if (enginesReady(outputFormat)) return Promise.resolve();
+    const runtime = typeof chrome !== 'undefined' ? chrome.runtime : null;
+    if (!runtime?.sendMessage) return Promise.reject(new Error('正在加载组件，请稍候 1 秒后重试'));
+    return runtime.sendMessage({ action: 'ensure_engines' }).then(reply => {
+      if (!enginesReady(outputFormat)) throw new Error(reply?.message || '渲染组件未能加载，请刷新网页后重试');
+    });
+  }
+
   // --- 全网通用的智能主要内容定位引擎 ---
   function findSmartContentContainer() {
     // 1. 优先定位学术网站 (Web of Science / PubMed / CNKI 等) 的核心文章白底卡片
     const textCache = new Map();
     const readText = element => {
-      if (!textCache.has(element)) textCache.set(element, element.innerText || '');
+      if (!textCache.has(element)) textCache.set(element, element.textContent || '');
       return textCache.get(element);
     };
     const headings = Array.from(document.querySelectorAll('h1, h2'));
@@ -89,7 +94,7 @@
 
     const semanticCandidates = Array.from(document.querySelectorAll(genericSelectors.join(',')));
     const scoredCandidate = semanticCandidates
-      .filter(el => el instanceof HTMLElement && el.innerText.trim().length > 100)
+      .filter(el => el instanceof HTMLElement && (el.textContent || '').trim().length > 100)
       .map(el => ({ el, score: getContentScore(el) }))
       .sort((a, b) => b.score - a.score)[0];
     if (scoredCandidate) return scoredCandidate.el;
@@ -114,10 +119,10 @@
   }
 
   function getContentScore(el) {
-    const text = (el.innerText || '').trim();
+    const text = (el.textContent || '').trim();
     const textScore = Math.min(text.length, 18000);
     const linkText = Array.from(el.querySelectorAll('a'))
-      .reduce((total, link) => total + (link.innerText || '').trim().length, 0);
+      .reduce((total, link) => total + (link.textContent || '').trim().length, 0);
     const linkPenalty = Math.min(linkText / Math.max(text.length, 1), 1) * 8000;
     const tagBonus = el.matches('article,main') ? 2500 : 0;
     const classBonus = /article|content|paper|record|document|post/i.test(`${el.id} ${el.className}`) ? 1400 : 0;
@@ -491,6 +496,53 @@
     set(root, 'max-height', 'none');
   }
 
+  function hideCloneElement(element) {
+    element.setAttribute('data-html2canvas-ignore', 'true');
+    element.style.setProperty('visibility', 'hidden', 'important');
+    // Descendants may explicitly set visibility:visible.
+    for (const child of element.querySelectorAll('*')) child.style.setProperty('visibility', 'hidden', 'important');
+  }
+
+  // One text walk finds the compact WOS action group. Per-node textContent
+  // repeats every descendant and dominates preprocessing on long records.
+  function findCompactWosActionGroups(root, view) {
+    if (!root) return [];
+    const fullTextRe = /出版商处的全文|全文链接|Full text links|Full text at publisher/i;
+    const actionRe = /添加到标记|标记结果列表|Add to marked|Marked List/i;
+    const exportRe = /导出|Export/i;
+    const pageText = root.textContent || '';
+    if (!fullTextRe.test(pageText) || !actionRe.test(pageText) || !exportRe.test(pageText)) return [];
+    const maxHeight = Math.min(180, view.innerHeight * 0.3);
+    const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const seeds = [];
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+      const value = textNode.nodeValue || '';
+      if ((fullTextRe.test(value) || actionRe.test(value) || exportRe.test(value)) && textNode.parentElement) {
+        seeds.push(textNode.parentElement);
+      }
+    }
+    const groups = [];
+    const seen = new Set();
+    for (const seed of seeds) {
+      let current = seed;
+      let chosen = null;
+      while (current && current !== root) {
+        const box = current.getBoundingClientRect();
+        if (box.height <= 0 || box.height > maxHeight) break;
+        const combined = current.textContent || '';
+        if (combined.length >= 1200) break;
+        if (fullTextRe.test(combined) && actionRe.test(combined) && exportRe.test(combined)) chosen = current;
+        current = current.parentElement;
+      }
+      if (chosen && !seen.has(chosen)) {
+        seen.add(chosen);
+        groups.push(chosen);
+      }
+    }
+    return groups;
+  }
+
   function prepareCaptureClone(clonedDocument, captureRoot = null) {
     const view = clonedDocument.defaultView;
     // Sticky toolbars can move from normal flow to the top after scrolling.
@@ -498,10 +550,11 @@
     // Visibility preserves the original layout and crop coordinates.
     const isWos = /(^|\.)(webofscience\.com|clarivate\.(com|cn))$/i.test(location.hostname);
     const hiddenRoots = [];
-    for (const element of (captureRoot ? [captureRoot, ...captureRoot.querySelectorAll('*')] : clonedDocument.querySelectorAll('*'))) {
+    const elements = captureRoot ? [captureRoot, ...captureRoot.querySelectorAll('*')] : clonedDocument.querySelectorAll('*');
+    for (const element of elements) {
       if (element === captureRoot) continue;
       const style = view.getComputedStyle(element);
-      if (!isWos && style.position !== 'fixed' && style.position !== 'sticky') continue;
+      if (style.position !== 'fixed' && style.position !== 'sticky') continue;
       const box = element.getBoundingClientRect();
       if (box.height <= 0 || box.height > Math.min(180, view.innerHeight * 0.3)) continue;
       const text = (element.textContent || '').replace(/\s+/g, ' ').trim();
@@ -517,28 +570,22 @@
           if (walker.currentNode.matches('button,[role="button"],a[href],input[type="button"],input[type="submit"]') && ++controlCount === 2) break;
         }
       }
-      const isFloatingActions = floatingCandidate && controlCount >= 2;
-      // WOS may position an outer wrapper while the action group itself is static.
-      // Require multiple distinctive labels so article metadata is not mistaken for UI.
-      const wosFullText = /出版商处的全文|全文链接|Full text links|Full text at publisher/i.test(text);
-      const wosActions = /添加到标记|标记结果列表|Add to marked|Marked List/i.test(text);
-      const isWosActionGroup = isWos && wosFullText && wosActions && /导出|Export/i.test(text);
       const label = [element.getAttribute('aria-label'), element.getAttribute('title'), element.id, typeof element.className === 'string' ? element.className : ''].join(' ');
       const isHelpWidget = style.position === 'fixed' && box.width <= 240 && box.height <= 180
         && /help|support|chat|帮助|客服/i.test(label);
-      if (element === captureRoot || (!isFloatingActions && !isWosActionGroup && !isHelpWidget)) continue;
-      hiddenRoots.push(element);
+      if ((floatingCandidate && controlCount >= 2) || isHelpWidget) hiddenRoots.push(element);
     }
-    for (const element of hiddenRoots) {
-      element.setAttribute('data-html2canvas-ignore', 'true');
-      element.style.setProperty('visibility', 'hidden', 'important');
-      // Descendants may explicitly set visibility:visible.
-      for (const child of element.querySelectorAll('*')) child.style.setProperty('visibility', 'hidden', 'important');
+    // WOS may position an outer wrapper while the action group itself is static.
+    if (isWos) {
+      const scope = captureRoot || clonedDocument.body || clonedDocument.documentElement;
+      for (const element of findCompactWosActionGroups(scope, view)) {
+        if (element !== captureRoot) hiddenRoots.push(element);
+      }
     }
-    // html2canvas 1.4 needs a compatibility pass for modern CSS colours, but
-    // asking for three computed styles on every cloned node is expensive on
-    // long papers. Inspect authored rules first and retain the conservative
-    // full pass whenever a stylesheet cannot be inspected.
+    for (const element of hiddenRoots) hideCloneElement(element);
+    // Readable stylesheets decide whether a rewrite is needed. An unreadable
+    // sheet still probes computed values, but only nodes whose used style
+    // actually contains a modern color function are rewritten.
     if (captureCloneMayUseModernColors(clonedDocument, captureRoot)) {
       normalizeCaptureColors(clonedDocument, captureRoot);
     }
@@ -557,20 +604,20 @@
       return false;
     };
 
+    let unreadable = false;
     for (const sheet of Array.from(clonedDocument.styleSheets || [])) {
       try {
         if (scanRules(sheet.cssRules)) return true;
       } catch (_) {
-        // Cross-origin stylesheets cannot be read. Keep correctness over the
-        // optimization because they may still supply modern computed colours.
-        return true;
+        unreadable = true;
       }
     }
 
     const scope = captureRoot
       ? [captureRoot, ...captureRoot.querySelectorAll('[style]')]
       : Array.from(clonedDocument.querySelectorAll('[style]'));
-    return scope.some(element => hasSyntax(element.getAttribute('style') || ''));
+    if (scope.some(element => hasSyntax(element.getAttribute('style') || ''))) return true;
+    return unreadable;
   }
 
   // html2canvas 1.4 cannot parse modern CSS colors. Normalize only its cloned DOM.
@@ -614,26 +661,29 @@
       }
       return value;
     }
+    const declarationsFrom = computed => {
+      const declarations = [];
+      for (const property of properties) {
+        const value = computed.getPropertyValue(property);
+        if (value && modern.test(value)) declarations.push([property, normalize(value)]);
+      }
+      return declarations;
+    };
     const updates = [];
     const pseudoRules = [];
     let index = 0;
     for (const element of (captureRoot ? [captureRoot, ...captureRoot.querySelectorAll('*')] : clonedDocument.querySelectorAll('*'))) {
       // Read computed values before writing to avoid inherited-color changes.
-      for (const pseudo of [null, '::before', '::after']) {
+      const declarations = declarationsFrom(view.getComputedStyle(element));
+      if (declarations.length) updates.push({ element, declarations });
+      for (const pseudo of ['::before', '::after']) {
         const computed = view.getComputedStyle(element, pseudo);
-        if (pseudo && ['none', 'normal'].includes(computed.content)) continue;
-        const declarations = [];
-        for (const property of properties) {
-          const value = computed.getPropertyValue(property);
-          if (modern.test(value)) declarations.push([property, normalize(value)]);
-        }
-        if (!declarations.length) continue;
-        if (pseudo) {
-          const id = String(index++);
-          element.setAttribute('data-wos-capture-color', id);
-          // One unique selector per pseudo, without relying on page IDs or classes.
-          pseudoRules.push({ element, pseudo, declarations });
-        } else updates.push({ element, declarations });
+        if (['none', 'normal', ''].includes(computed.content)) continue;
+        const pseudoDeclarations = declarationsFrom(computed);
+        if (!pseudoDeclarations.length) continue;
+        element.setAttribute('data-wos-capture-color', String(index++));
+        // One unique selector per pseudo, without relying on page IDs or classes.
+        pseudoRules.push({ element, pseudo, declarations: pseudoDeclarations });
       }
     }
     for (const { element, declarations } of updates) {
@@ -671,13 +721,18 @@
     const viewport = { x: window.scrollX, y: window.scrollY, width: document.documentElement.clientWidth, height: window.innerHeight };
     const positions = new Map();
     const attribute = 'data-wos-scroll-' + Math.random().toString(36).slice(2);
-    for (const element of document.querySelectorAll('*')) {
-      if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
-        const id = String(positions.size);
-        positions.set(element, { left: element.scrollLeft, top: element.scrollTop, id });
-      }
-    }
-    for (const [element, position] of positions) element.setAttribute(attribute, position.id);
+    const remember = element => {
+      if (!element || positions.has(element)) return;
+      const left = element.scrollLeft || 0;
+      const top = element.scrollTop || 0;
+      if (!left && !top) return;
+      if (!(element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth)) return;
+      const id = String(positions.size);
+      positions.set(element, { left, top, id });
+      element.setAttribute(attribute, id);
+    };
+    remember(document.scrollingElement);
+    for (const element of document.querySelectorAll('*')) remember(element);
     const prevent = event => {
       if (event.cancelable) event.preventDefault();
       event.stopImmediatePropagation();
@@ -695,10 +750,14 @@
         if (window.scrollX !== viewport.x || window.scrollY !== viewport.y) {
           window.scrollTo({ left: viewport.x, top: viewport.y, behavior: 'instant' });
         }
-      } else {
+      } else if (element instanceof Element) {
         const position = positions.get(element);
-        if (position && (element.scrollLeft !== position.left || element.scrollTop !== position.top)) {
-          element.scrollTo({ ...position, behavior: 'instant' });
+        if (position) {
+          if (element.scrollLeft !== position.left || element.scrollTop !== position.top) {
+            element.scrollTo({ left: position.left, top: position.top, behavior: 'instant' });
+          }
+        } else if (element.scrollLeft || element.scrollTop) {
+          element.scrollTo({ left: 0, top: 0, behavior: 'instant' });
         }
       }
     };
@@ -777,6 +836,50 @@
     };
   }
 
+  // Positions come from the live document, so omitting a sibling does not
+  // reflow kept nodes. Head and styles stay because the clone needs them.
+  function buildCaptureKeepSet(rect) {
+    const root = document.body;
+    if (!root || !rect) return null;
+    const nodes = root.querySelectorAll('*');
+    const docWidth = Math.max(1, document.documentElement.scrollWidth);
+    const docHeight = Math.max(1, document.documentElement.scrollHeight);
+    if (nodes.length < 400 || (rect.width * rect.height) / (docWidth * docHeight) > 0.65) return null;
+    const pad = 64;
+    const view = {
+      left: rect.x - window.scrollX - pad,
+      top: rect.y - window.scrollY - pad,
+      right: rect.x - window.scrollX + rect.width + pad,
+      bottom: rect.y - window.scrollY + rect.height + pad
+    };
+    const keep = new Set([document.documentElement, document.head, document.body].filter(Boolean));
+    for (const element of root.querySelectorAll('style, link[rel="stylesheet"], base')) {
+      let node = element;
+      while (node && !keep.has(node)) {
+        keep.add(node);
+        node = node.parentElement;
+      }
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const element = nodes[i];
+      const box = element.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0 || box.bottom <= view.top || box.top >= view.bottom || box.right <= view.left || box.left >= view.right) continue;
+      let node = element;
+      while (node && !keep.has(node)) {
+        keep.add(node);
+        node = node.parentElement;
+      }
+    }
+    return keep;
+  }
+
+  function shouldIgnoreCaptureElement(element, keepSet) {
+    if (!element || element === document.documentElement || element === document.head || element === document.body) return false;
+    const tag = element.tagName;
+    if (tag === 'STYLE' || tag === 'LINK' || tag === 'BASE') return false;
+    return !keepSet.has(element);
+  }
+
   async function exportElementToPdf(targetElement, options = {}) {
     if (isExporting) return;
     if (!targetElement) {
@@ -785,17 +888,7 @@
       return;
     }
 
-    if (typeof html2canvas === 'undefined') {
-      showToast('⚠️ 正在加载组件，请稍候 1 秒后重试', 'warning');
-      return;
-    }
-
-    const JsPDFClass = getJsPdfInstance();
-    if (!JsPDFClass && (!options.outputFormat || options.outputFormat === 'pdf')) {
-      showToast('⚠️ 未检测到 PDF 生成器，请刷新网页重试', 'warning');
-      return;
-    }
-
+    let JsPDFClass = null;
     const requested = Number(options.resolutionScale || currentResolutionScale || 2.0);
     const requestedScale = Number.isFinite(requested) && requested > 0 ? Math.min(4, requested) : 2;
     const capture = options.captureRect;
@@ -843,7 +936,16 @@
     const job = createExportJob();
     isExporting = true;
     try {
-      // Freeze synchronously when export starts, before the first async yield.
+      if (!enginesReady(outputFormat)) {
+        job.stage('1 / 4 · 加载渲染组件', 8);
+        await ensureEngines(outputFormat);
+        job.check();
+      }
+      if (outputFormat === 'pdf') {
+        JsPDFClass = getJsPdfInstance();
+        if (!JsPDFClass) throw new Error('未检测到 PDF 生成器，请刷新网页重试');
+      }
+      // Freeze synchronously once the renderer is present, before the next yield.
       scrollLock = freezeCaptureScroll();
       job.stage('1 / 4 · 准备页面与图片', 10);
       await yieldToBrowser();
@@ -869,13 +971,18 @@
       job.stage('2 / 4 · 渲染选区，复杂页面可能需要更久', 30);
       await yieldToBrowser();
       job.check();
+      const keepSet = capture ? buildCaptureKeepSet(capture) : null;
+      const trace = window.__WOS_EXPORT_TRACE__;
+      const renderStarted = performance.now();
       const renderOptions = {
         scale: scale,
         useCORS: true,
         allowTaint: false,
         logging: false,
         backgroundColor: '#ffffff',
+        ignoreElements: keepSet ? element => shouldIgnoreCaptureElement(element, keepSet) : undefined,
         onclone: (doc, root) => {
+          if (trace && typeof trace === 'object') trace.cloneNodes = doc.querySelectorAll('*').length;
           cloneFrame = doc.defaultView.frameElement;
           job.check();
           scrollLock.restoreClone(doc);
@@ -898,6 +1005,7 @@
         ...(capture ? { x: capture.x, y: capture.y, width: capture.width, height: capture.height } : {})
       };
       canvas = await html2canvas(capture ? document.documentElement : targetElement, renderOptions);
+      if (trace && typeof trace === 'object') trace.renderMs = Math.round(performance.now() - renderStarted);
       job.check();
       job.stage('3 / 4 · 编码文件', 65);
       await yieldToBrowser();
@@ -990,8 +1098,7 @@
         sliceCanvas = document.createElement('canvas');
         sliceCanvas.width = canvas.width;
         const sliceCtx = sliceCanvas.getContext('2d');
-        sliceCtx.imageSmoothingEnabled = true;
-        sliceCtx.imageSmoothingQuality = 'high';
+        sliceCtx.imageSmoothingEnabled = false;
 
         let renderedHeightPx = 0;
         let pageCount = 0;
@@ -1008,8 +1115,7 @@
           sliceCanvas.height = currentSlicePx;
           sliceCtx.fillStyle = '#ffffff';
           sliceCtx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
-          sliceCtx.imageSmoothingEnabled = true;
-          sliceCtx.imageSmoothingQuality = 'high';
+          sliceCtx.imageSmoothingEnabled = false;
           sliceCtx.drawImage(
             canvas,
             0, renderedHeightPx, canvas.width, currentSlicePx,
@@ -1307,9 +1413,18 @@
       scrollFrame = requestAnimationFrame(autoScroll);
     };
 
+    let selectionFrame = 0;
+    const scheduleSelectionRender = () => {
+      if (selectionFrame) return;
+      selectionFrame = requestAnimationFrame(() => {
+        selectionFrame = 0;
+        if (!adjuster.isConnected) return;
+        if (state.dragging) moveEdge();
+        else render();
+      });
+    };
     const onSelectionScroll = () => {
-      if (state.dragging) moveEdge();
-      else render();
+      if (!state.dragging) scheduleSelectionRender();
     };
 
     const finishDrag = () => {
@@ -1331,7 +1446,6 @@
       event.preventDefault();
       pointerX = event.clientX;
       pointerY = event.clientY;
-      moveEdge();
     };
 
     const startDrag = (event) => {
@@ -1369,6 +1483,7 @@
 
     const close = () => {
       closeAdjuster = null;
+      cancelAnimationFrame(selectionFrame);
       finishDrag();
       adjuster.remove();
       panel.remove();
@@ -1376,7 +1491,7 @@
       guidanceBanner.remove();
       document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onSelectionScroll, true);
-      window.removeEventListener('resize', render, true);
+      window.removeEventListener('resize', scheduleSelectionRender, true);
       window.removeEventListener('blur', finishDrag);
     };
 
@@ -1494,7 +1609,7 @@
 
     document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onSelectionScroll, true);
-    window.addEventListener('resize', render, true);
+    window.addEventListener('resize', scheduleSelectionRender, true);
     window.addEventListener('blur', finishDrag);
     closeAdjuster = close;
     render();
@@ -1521,15 +1636,38 @@
       }
     };
 
+    let hoverX = 0;
+    let hoverY = 0;
+    let hoverFrame = 0;
+    let hoverMode = '';
+    const schedulePickerFrame = mode => {
+      if (mode === 'move') hoverMode = 'move';
+      else if (hoverMode !== 'move') hoverMode = 'refresh';
+      if (hoverFrame) return;
+      hoverFrame = requestAnimationFrame(() => {
+        hoverFrame = 0;
+        const modeNow = hoverMode;
+        hoverMode = '';
+        if (!isPicking) return;
+        if (modeNow === 'refresh') {
+          refreshMarker();
+          return;
+        }
+        const target = document.elementFromPoint(hoverX, hoverY);
+        if (!target || target.closest('#wos-guidance-banner,#wos-pdf-floating-widget,#wos-mask-overlay,#wos-export-target-marker')) return;
+        if (target === currentHighlightedEl) return;
+        if (currentHighlightedEl) currentHighlightedEl.classList.remove('wos-element-highlighted');
+        currentHighlightedEl = target;
+        currentHighlightedEl.classList.add('wos-element-highlighted');
+        refreshMarker();
+      });
+    };
+
     function onMouseMove(e) {
       if (!isPicking) return;
-      const target = document.elementFromPoint(e.clientX, e.clientY);
-      if (!target || target.closest('#wos-guidance-banner,#wos-pdf-floating-widget,#wos-mask-overlay,#wos-export-target-marker')) return;
-      if (target === currentHighlightedEl) return;
-      if (currentHighlightedEl) currentHighlightedEl.classList.remove('wos-element-highlighted');
-      currentHighlightedEl = target;
-      currentHighlightedEl.classList.add('wos-element-highlighted');
-      refreshMarker();
+      hoverX = e.clientX;
+      hoverY = e.clientY;
+      schedulePickerFrame('move');
     }
 
     function onClick(e) {
@@ -1537,7 +1675,10 @@
       if (e.target.closest('#wos-guidance-banner,#wos-pdf-floating-widget,#wos-mask-overlay')) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      const selected = currentHighlightedEl || document.elementFromPoint(e.clientX, e.clientY);
+      const hit = document.elementFromPoint(e.clientX, e.clientY);
+      const selected = hit && !hit.closest('#wos-guidance-banner,#wos-pdf-floating-widget,#wos-mask-overlay,#wos-export-target-marker')
+        ? hit
+        : currentHighlightedEl;
       stopElementPicker();
       if (selected) openRegionAdjuster(selected, options, 'picker');
     }
@@ -1567,18 +1708,19 @@
       marker.remove();
       maskOverlay.remove();
       guidanceBanner.remove();
+      cancelAnimationFrame(hoverFrame);
       document.removeEventListener('mousemove', onMouseMove, true);
       document.removeEventListener('click', onClick, true);
       document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', refreshMarker, true);
-      window.removeEventListener('scroll', refreshMarker, true);
+      window.removeEventListener('resize', schedulePickerFrame, true);
+      window.removeEventListener('scroll', schedulePickerFrame, true);
     }
 
     document.addEventListener('mousemove', onMouseMove, true);
     document.addEventListener('click', onClick, true);
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', refreshMarker, true);
-    window.addEventListener('scroll', refreshMarker, true);
+    window.addEventListener('resize', schedulePickerFrame, true);
+    window.addEventListener('scroll', schedulePickerFrame, true);
     return true;
   }
   // --- 悬浮操作胶囊更新 ---

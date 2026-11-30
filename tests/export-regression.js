@@ -167,7 +167,7 @@ async (page) => {
   state = await page.evaluate(() => window.capture);
   check('intentional non-scrolling clipping remains intact', state.width === 800 && state.height === 2320, state);
   state = await page.evaluate(() => new Promise(resolve => window.message({ action: 'check_status' }, null, resolve)));
-  check('content version handshake is current', state.version === '4.0.0', state);
+  check('content version handshake is current', state.version === '4.1.0', state);
   for (const format of ['png', 'jpeg']) {
     await setup('<style>body{margin:0}article{margin:100px;width:100px;height:100px;background:rgb(0,200,0)}</style><article></article>');
     await pick('article', { ...options, outputFormat: format, margins: { top: 1, bottom: 3, left: 2, right: 4 } });
@@ -216,6 +216,19 @@ async (page) => {
   await page.evaluate(() => { HTMLCanvasElement.prototype.toBlob = window.realToBlob; });
   await exportNow();
   check('real PDF encoding succeeds after retry', await page.evaluate(() => window.pdf?.pages > 0 && window.pdf?.header.startsWith('%PDF')));
+
+  const longRows = Array.from({ length: 800 }, (_, i) => `<p id="p${i}" style="background:${i === 10 ? 'rgb(0,200,0)' : 'white'}"><span></span><span></span><span></span>Row ${i}</p>`).join('');
+  await setup(`<style>body{margin:0}p{position:relative;height:40px;margin:0}p span{position:absolute;left:0;top:0;width:8px;height:8px}</style><div id="head">HEAD</div>${longRows}`);
+  await page.evaluate(() => { window.__WOS_EXPORT_TRACE__ = {}; });
+  await pick('#p10');
+  await exportNow();
+  state = await page.evaluate(() => ({
+    capture: window.capture,
+    trace: window.__WOS_EXPORT_TRACE__,
+    live: document.querySelectorAll('*').length
+  }));
+  check('long page export matches the selected row', state.capture?.height === 80 && state.capture?.bottom?.[1] > 150, state);
+  check('long page clones fewer nodes than the document', state.trace?.cloneNodes > 0 && state.trace.cloneNodes < state.live / 5, state);
 
   return { passed: results.filter(r => r.pass).length, total: results.length, results };
 }
