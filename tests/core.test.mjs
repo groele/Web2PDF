@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { pngChunkString } from '../src/core/encoder.js';
 import { pageBounds } from '../src/selection/edges.js';
 import { getSafeScale, pageBatches } from '../src/core/memory.js';
 import { collectBoundaries, planPdfPages } from '../src/core/pagination.js';
@@ -66,4 +67,15 @@ test('very narrow crops fail early and adaptive PDFs fall back to A4 above the s
   assert.deepEqual(small.ends, [1000]);
   const tall = planPdfPages({ width: 1000, height: 21000 }, { ...a4, scale: 1, mode: 'adaptive' });
   assert.equal(tall.page.format, 'a4');
+});
+
+test('PDF stream conversion preserves every byte and limits temporary allocations', () => {
+  const bytes = Uint8Array.from({ length: 65538 }, (_, i) => i % 256);
+  const chunk = bytes.subarray(1, 65537);
+  const expected = Buffer.from(chunk).toString('latin1');
+  const fallback = view => Buffer.from(view).toString('latin1');
+  assert.equal(pngChunkString(chunk, fallback), expected);
+  Object.defineProperty(chunk, 'toBase64', { value: undefined });
+  assert.equal(pngChunkString(chunk, fallback), expected);
+  assert.equal(pngChunkString(bytes, () => 'large'), 'large');
 });

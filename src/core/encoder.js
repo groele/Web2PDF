@@ -41,6 +41,13 @@ async function encodeCanvas(canvas, mimeType, quality) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+// jsPDF needs a binary string, with one code unit per byte. Native conversion
+// avoids passing every byte as an argument. Bound the temporary Base64 string.
+export function pngChunkString(data, fallback) {
+  if (data.length <= 65536 && typeof data.toBase64 === 'function') return atob(data.toBase64());
+  return fallback(data);
+}
+
 // Canvas-generated, non-interlaced RGB PNGs already contain the zlib
 // stream PDF needs for FlateDecode with PNG prediction. Leave all other
 // layouts (including transparency) to the bundled jsPDF decoder.
@@ -64,7 +71,7 @@ function useCanvasPngStream(pdf) {
       const end = offset + 8 + length;
       if (end + 4 > bytes.length) return fallback();
       if (type === 0x49444154) { // IDAT
-        chunks.push(toBinary(bytes.subarray(offset + 8, end)));
+        chunks.push(pngChunkString(bytes.subarray(offset + 8, end), toBinary));
       } else if (type === 0x49454e44 && chunks.length) { // IEND
         return {
           alias, index, width, height, data: chunks.join(''),

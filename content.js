@@ -686,6 +686,10 @@
     if (!blob) throw new Error("无法编码图片，请缩小选区或降低倍率");
     return new Uint8Array(await blob.arrayBuffer());
   }
+  function pngChunkString(data, fallback) {
+    if (data.length <= 65536 && typeof data.toBase64 === "function") return atob(data.toBase64());
+    return fallback(data);
+  }
   function useCanvasPngStream(pdf) {
     const decode = pdf.processPNG;
     const toBinary = pdf.__addimage__?.arrayBufferToBinaryString;
@@ -704,7 +708,7 @@
         const end = offset + 8 + length;
         if (end + 4 > bytes.length) return fallback();
         if (type === 1229209940) {
-          chunks.push(toBinary(bytes.subarray(offset + 8, end)));
+          chunks.push(pngChunkString(bytes.subarray(offset + 8, end), toBinary));
         } else if (type === 1229278788 && chunks.length) {
           return {
             alias,
