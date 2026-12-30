@@ -1,5 +1,5 @@
 import { createGuidanceBanner, createMaskOverlay, createExportTargetMarker, showToast } from '../ui/overlays.js';
-import { elementBounds, viewportRect } from './edges.js';
+import { elementBounds, isVisible, viewportRect } from './edges.js';
 
 const ignored = '#wos-guidance-banner,#wos-pdf-floating-widget,#wos-mask-overlay,#wos-export-target-marker';
 
@@ -11,8 +11,13 @@ export function startElementPicker(onSelect, onCancel) {
   const observer = new ResizeObserver(schedule);
 
   function hit(x, y) {
-    const el = document.elementFromPoint(x, y);
+    let el = document.elementFromPoint(x, y);
     if (!el || el.closest(ignored)) return null;
+    // A transparent overlay can still receive pointer events.
+    if (!isVisible(el)) {
+      el = document.elementsFromPoint(x, y).find(node => !node.closest(ignored) && isVisible(node));
+      if (!el) return null;
+    }
     // SVG paths often cover only a small part of the visible icon or chart.
     return el.ownerSVGElement || el;
   }

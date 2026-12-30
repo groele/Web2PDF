@@ -1,9 +1,11 @@
+import { isVisible } from './edges.js';
+
 const nonContent = 'nav,aside,footer,[role="navigation"],[role="complementary"],[role="toolbar"],[aria-hidden="true"],[data-html2canvas-ignore]';
 
 function visibleContent(el) {
   if (el.closest(nonContent)) return false;
   const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+  return rect.width > 0 && rect.height > 0 && isVisible(el);
 }
 
 // --- 全网通用的智能主要内容定位引擎 ---

@@ -79,7 +79,7 @@ async function renderFile(target, settings, pdfOptions, mode) {
   }
   if (limit < 0.75) throw new Error('选区过大，请缩小范围或使用 A4 页面矩形');
   job.stage('2 / 4 · 渲染选区，复杂页面可能需要更久', 30);
-  const { canvas, scale, clonedBoundaries } = await renderSelection(target, { ...settings, scale: limit });
+  const { canvas, scale, clonedLayout } = await renderSelection(target, { ...settings, mode, scale: limit });
   try {
     job.stage('3 / 4 · 编码文件', 35);
     await yieldToBrowser();
@@ -88,7 +88,7 @@ async function renderFile(target, settings, pdfOptions, mode) {
       await downloadCanvasAsImage(canvas, pdfOptions.fileName, outputFormat, job);
       return { scale, width: canvas.width, height: canvas.height };
     }
-    const layout = planPdfPages(canvas, { mode, margins, scale, targetElement: target, clonedBoundaries, capture });
+    const layout = clonedLayout ?? planPdfPages(canvas, { mode, margins, scale, targetElement: target, capture });
     if (mode !== 'a4' && layout.page.format === 'a4') showToast('选区超出单页尺寸上限，已切换 A4 分页');
     const writer = createPdfWriter(layout, pdfOptions);
     await writer.append(canvas);

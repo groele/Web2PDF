@@ -15,32 +15,55 @@ export function pageBounds(rect, x, y, width, height) {
 export const pageWidth = () => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, innerWidth);
 export const pageHeight = () => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, innerHeight);
 
-export function elementBounds(element) {
-  const rect = element.getBoundingClientRect();
-  if (!rect.width || !rect.height) return null;
+export function isVisible(element) {
+  if (element.checkVisibility) {
+    return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  }
+  if (getComputedStyle(element).visibility !== 'visible') return false;
+  for (let el = element; el; el = el.parentElement) {
+    if (getComputedStyle(el).opacity === '0') return false;
+  }
+  return true;
+}
+
+// Cache only during one hit test. Scroll and layout can change before the next frame.
+function clippingBox(parent) {
+  const style = getComputedStyle(parent);
+  if (style.display === 'inline' || style.display === 'contents' ||
+      (style.overflowX === 'visible' && style.overflowY === 'visible')) return null;
+  const clip = parent.getBoundingClientRect();
+  const sx = parent.offsetWidth ? clip.width / parent.offsetWidth : 1;
+  const sy = parent.offsetHeight ? clip.height / parent.offsetHeight : 1;
+  const left = clip.left + parent.clientLeft * sx;
+  const top = clip.top + parent.clientTop * sy;
+  return {
+    left: style.overflowX === 'visible' ? -Infinity : left,
+    right: style.overflowX === 'visible' ? Infinity : left + parent.clientWidth * sx,
+    top: style.overflowY === 'visible' ? -Infinity : top,
+    bottom: style.overflowY === 'visible' ? Infinity : top + parent.clientHeight * sy
+  };
+}
+
+function visibleBox(element, rect, clips) {
+  if (!rect.width || !rect.height || !isVisible(element)) return null;
   const box = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
-  // Intersect with actual clipping ancestors, never the viewport itself:
-  // a normal article can continue below the fold.
   for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
     if (parent === document.documentElement) break;
-    const style = getComputedStyle(parent);
-    if (style.display === 'inline' || style.display === 'contents' ||
-        (style.overflowX === 'visible' && style.overflowY === 'visible')) continue;
-    const clip = parent.getBoundingClientRect();
-    const sx = clip.width / parent.offsetWidth || 1;
-    const sy = clip.height / parent.offsetHeight || 1;
-    if (style.overflowX !== 'visible') {
-      const left = clip.left + parent.clientLeft * sx;
-      box.left = Math.max(left, box.left);
-      box.right = Math.min(left + parent.clientWidth * sx, box.right);
-    }
-    if (style.overflowY !== 'visible') {
-      const top = clip.top + parent.clientTop * sy;
-      box.top = Math.max(top, box.top);
-      box.bottom = Math.min(top + parent.clientHeight * sy, box.bottom);
-    }
+    if (!clips.has(parent)) clips.set(parent, clippingBox(parent));
+    const clip = clips.get(parent);
+    if (!clip) continue;
+    box.left = Math.max(clip.left, box.left);
+    box.right = Math.min(clip.right, box.right);
+    box.top = Math.max(clip.top, box.top);
+    box.bottom = Math.min(clip.bottom, box.bottom);
+    if (box.right <= box.left || box.bottom <= box.top) return null;
   }
-  return pageBounds(box, scrollX, scrollY, pageWidth(), pageHeight());
+  return box;
+}
+
+export function elementBounds(element) {
+  const box = visibleBox(element, element.getBoundingClientRect(), new Map());
+  return box && pageBounds(box, scrollX, scrollY, pageWidth(), pageHeight());
 }
 
 export function viewportRect(bounds) {
@@ -50,42 +73,46 @@ export function viewportRect(bounds) {
 
 const overlays = '#wos-region-adjuster,#wos-region-adjuster-panel,#wos-export-target-marker,#wos-mask-overlay,#wos-guidance-banner,#wos-pdf-floating-widget,#wos-toast-message';
 
-// Probe on both sides of the dragged edge. A fixed number of hit tests avoids
-// indexing the page or retaining stale boxes when the document scrolls.
-export function snapEdge(side, position, cross, corner = false) {
-  const horizontal = side === 'left' || side === 'right';
-  const offset = horizontal ? scrollX : scrollY;
-  const point = position - offset;
-  const seen = new Set();
-  let best = null;
-  let distance = SNAP_DISTANCE;
+// Both axes share a single 3 × 3 grid at a corner, or three probes on a side.
+// Measure each hit once and compare the visible edges, not the unclipped box.
+export function snapEdges(sides, x, y) {
   const d = SNAP_DISTANCE + 1;
-  const probes = [[point, cross], [point - d, cross], [point + d, cross]];
-  // If both coordinates miss the target, sample inside the nearby corners.
-  if (corner) {
-    for (const delta of [-d, d]) probes.push([point - d, cross + delta], [point + d, cross + delta]);
-  }
-  for (const [probe, perpendicular] of probes) {
-    const x = horizontal ? probe : perpendicular;
-    const y = horizontal ? perpendicular : probe;
-    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
-    for (const el of document.elementsFromPoint(x, y)) {
-      if (seen.has(el) || el === document.body || el === document.documentElement || el.closest(overlays)) continue;
-      seen.add(el);
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 8 || rect.height < 8) continue;
-      const style = getComputedStyle(el);
-      if (style.display === 'inline' || style.visibility !== 'visible' || style.opacity === '0') continue;
-      for (const edge of horizontal ? [rect.left, rect.right] : [rect.top, rect.bottom]) {
-        const round = side === 'left' || side === 'top' ? Math.floor : Math.ceil;
-        const candidate = round(edge + offset);
+  const offsets = [0, -d, d];
+  const horizontal = sides.some(side => side === 'left' || side === 'right');
+  const vertical = sides.some(side => side === 'top' || side === 'bottom');
+  const seen = new Set();
+  const clips = new Map();
+  const result = {};
+  const sx = scrollX, sy = scrollY;
+  function consider(el) {
+    if (seen.has(el) || el === document.body || el === document.documentElement) return;
+    seen.add(el);
+    if (el.closest(overlays)) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) return;
+    if (getComputedStyle(el).display === 'inline') return;
+    const box = visibleBox(el, rect, clips);
+    if (!box) return;
+    for (const side of sides) {
+      const isX = side === 'left' || side === 'right';
+      const position = isX ? x : y;
+      const round = side === 'left' || side === 'top' ? Math.floor : Math.ceil;
+      for (const edge of isX ? [box.left, box.right] : [box.top, box.bottom]) {
+        const candidate = round(edge + (isX ? sx : sy));
         const gap = Math.abs(candidate - position);
-        if (gap <= SNAP_DISTANCE && (best === null || gap < distance)) {
-          best = candidate;
-          distance = gap;
+        if (gap <= SNAP_DISTANCE && (result[side] == null || gap < Math.abs(result[side] - position))) {
+          result[side] = candidate;
         }
       }
     }
   }
-  return best;
+  for (const dx of horizontal ? offsets : [0]) {
+    for (const dy of vertical ? offsets : [0]) {
+      const px = x - sx + dx, py = y - sy + dy;
+      if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+      for (const el of document.elementsFromPoint(px, py)) consider(el);
+      if (sides.every(side => result[side] === (side === 'left' || side === 'right' ? x : y))) return result;
+    }
+  }
+  return result;
 }

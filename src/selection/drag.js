@@ -1,4 +1,4 @@
-import { pageWidth, pageHeight, snapEdge } from './edges.js';
+import { pageWidth, pageHeight, snapEdges } from './edges.js';
 
 const MIN_SIZE = 1;
 
@@ -28,12 +28,13 @@ export function bindDrag({ state, handles, adjuster, render, pending, disabled }
     } else {
       const snapped = [];
       const sides = state.dragging.split('-');
+      const x = Math.round(pointX), y = Math.round(pointY);
+      const raw = { left: x, right: x, top: y, bottom: y };
+      const moved = sides.some(side => initialEdge[side] !== raw[side]);
+      const edges = moved && !bypassSnap ? snapEdges(sides, x, y) : {};
       for (const side of sides) {
-        const horizontal = side === 'left' || side === 'right';
-        const raw = Math.round(horizontal ? pointX : pointY);
-        const cross = horizontal ? pointY - window.scrollY : pointX - window.scrollX;
-        const edge = bypassSnap || initialEdge[side] === raw ? null : snapEdge(side, raw, cross, sides.length === 2);
-        const value = edge ?? raw;
+        const edge = initialEdge[side] === raw[side] ? null : edges[side];
+        const value = edge ?? raw[side];
         if (side === 'top') state.top = Math.max(0, Math.min(value, state.bottom - MIN_SIZE));
         if (side === 'bottom') state.bottom = Math.min(pHeight, Math.max(value, state.top + MIN_SIZE));
         if (side === 'left') state.left = Math.max(0, Math.min(value, state.right - MIN_SIZE));

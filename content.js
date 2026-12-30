@@ -207,40 +207,64 @@
 
   // src/core/pagination.js
   var MAX_CONTINUOUS_HEIGHT_MM = 5e3;
-  function collectBoundaries(root, crop = null) {
+  var MIN_FILL = 0.62;
+  var MAX_PAGES = 1e3;
+  var pageLimitMessage = "分页过多，请增加选区宽度或分段导出";
+  function collectLineGaps(element, crop, lines) {
+    const range = element.ownerDocument.createRange();
+    range.selectNodeContents(element);
+    const fragments = Array.from(range.getClientRects()).filter((rect) => rect.width && rect.height && rect.right > crop.left && rect.left < crop.right && rect.bottom > crop.top && rect.top < crop.bottom).sort((a, b) => a.top - b.top);
+    let previousBottom;
+    for (const rect of fragments) {
+      if (previousBottom != null && rect.top >= previousBottom) {
+        lines.push((previousBottom + rect.top) / 2 - crop.top);
+      }
+      previousBottom = Math.max(previousBottom ?? rect.bottom, rect.bottom);
+    }
+  }
+  function collectBoundaries(root, crop = null, pageHeight2 = Infinity) {
     const origin = root.getBoundingClientRect();
     const left = origin.left + (crop?.x ?? 0);
     const right = left + (crop?.width ?? origin.width);
     const top = origin.top + (crop?.y ?? 0);
     const bottom = top + (crop?.height ?? origin.height);
-    const boundaries = [];
+    const blocks = [], lines = [];
     for (const el of root.querySelectorAll("h1,h2,h3,h4,p,li,blockquote,pre,figure,table,tr,img,section,article")) {
       const box = el.getBoundingClientRect();
-      if (!box.height || !box.width || box.right <= left || box.left >= right) continue;
-      if (box.bottom > top && box.bottom < bottom) boundaries.push(box.bottom - top);
+      if (!box.height || !box.width || box.right <= left || box.left >= right || box.bottom <= top || box.top >= bottom) continue;
+      const heading = /^H[1-4]$/.test(el.tagName) && el.nextElementSibling;
+      const breakAt = heading ? box.top : box.bottom;
+      if (breakAt > top && breakAt < bottom) blocks.push(breakAt - top);
+      if (box.height > pageHeight2 * (1 - MIN_FILL) && el.matches("p,pre,li,blockquote") && !el.querySelector("p,pre,li,blockquote,table,figure")) {
+        collectLineGaps(el, { left, right, top, bottom }, lines);
+      }
     }
-    return boundaries;
+    return { blocks, lines };
   }
-  function getPreferredPageBreaks(canvasHeight, defaultPageHeightPx, scale, boundaries) {
-    const candidates = boundaries.map((y) => Math.round(y * scale)).filter((bottom) => bottom > 0 && bottom < canvasHeight).sort((a, b) => a - b);
+  function getPreferredPageBreaks(canvasHeight, defaultPageHeightPx, scale, { blocks, lines }) {
+    function makeCursor(boundaries) {
+      const candidates = boundaries.map((y) => Math.round(y * scale)).filter((bottom) => bottom > 0 && bottom < canvasHeight).sort((a, b) => a - b);
+      let index = 0;
+      return (minimum, ideal) => {
+        while (index < candidates.length && candidates[index] <= ideal) index++;
+        const last = candidates[index - 1];
+        return last >= minimum ? last : null;
+      };
+    }
+    const lastBlock = makeCursor(blocks);
+    const lastLine = makeCursor(lines);
     const breaks = [];
     let top = 0;
-    let candidateIndex = 0;
     while (top + defaultPageHeightPx < canvasHeight) {
+      if (breaks.length >= MAX_PAGES - 1) throw new Error(pageLimitMessage);
       const ideal = top + defaultPageHeightPx;
-      const minimum = top + Math.floor(defaultPageHeightPx * 0.62);
-      let next = 0;
-      while (candidateIndex < candidates.length && candidates[candidateIndex] <= ideal) {
-        const bottom = candidates[candidateIndex++];
-        if (bottom >= minimum) next = bottom;
-      }
-      if (!next || next <= top + 64) next = ideal;
-      breaks.push(next);
-      top = next;
+      const minimum = top + Math.max(65, Math.floor(defaultPageHeightPx * MIN_FILL));
+      top = lastBlock(minimum, ideal) ?? lastLine(minimum, ideal) ?? ideal;
+      breaks.push(top);
     }
     return breaks;
   }
-  function planPdfPages(canvas, { mode, margins, scale, targetElement, clonedBoundaries, capture }) {
+  function planPdfPages(canvas, { mode, margins, scale, targetElement, boundaries, capture }) {
     if (mode === "adaptive" || mode === "continuous") {
       const widthMm2 = canvas.width / scale * 25.4 / 96;
       const pageWidth2 = widthMm2 + margins.left + margins.right;
@@ -255,12 +279,12 @@
     }
     const widthMm = 210 - margins.left - margins.right;
     const pageHeightPx = Math.floor((297 - margins.top - margins.bottom) * canvas.width / widthMm);
-    if (pageHeightPx < 1 || canvas.height / pageHeightPx > 1e3) throw new Error("分页过多，请增加选区宽度或分段导出");
+    if (pageHeightPx < 1 || canvas.height / pageHeightPx > MAX_PAGES) throw new Error(pageLimitMessage);
     const ends = canvas.height <= pageHeightPx ? [] : getPreferredPageBreaks(
       canvas.height,
       pageHeightPx,
       scale,
-      clonedBoundaries ?? collectBoundaries(targetElement, capture)
+      boundaries ?? collectBoundaries(targetElement, capture, pageHeightPx / scale)
     );
     ends.push(canvas.height);
     return { page: { orientation: "p", unit: "mm", format: "a4" }, widthMm, ends };
@@ -558,8 +582,9 @@
     const cleanups = [];
     const imageTasks = Array.from(targetElement.querySelectorAll("img")).filter((img) => {
       if (img.complete) return false;
-      if (!capture || img.loading !== "lazy") return true;
+      if (!capture) return true;
       const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return img.loading !== "lazy" && img.getClientRects().length > 0;
       const left = capture.x - window.scrollX;
       const top = capture.y - window.scrollY;
       return rect.right > left && rect.left < left + capture.width && rect.bottom > top && rect.top < top + capture.height;
@@ -590,8 +615,8 @@
     }
   }
   var yieldToBrowser = () => new Promise((resolve) => setTimeout(resolve, 0));
-  async function renderSelection(targetElement, { capture, requestedScale, scale, outputFormat, margins, usePng, job, scrollLock, fullScroll, pixelHeight }) {
-    let canvas, cloneFrame, scrollPlan, clonedBoundaries;
+  async function renderSelection(targetElement, { capture, requestedScale, scale, mode, outputFormat, margins, usePng, job, scrollLock, fullScroll, pixelHeight }) {
+    let canvas, cloneFrame, scrollPlan, clonedLayout;
     const restoreExtensionUi = hideExtensionUi();
     try {
       document.getElementById("wos-toast-message")?.remove();
@@ -622,7 +647,12 @@
             renderOptions.scale = scale;
             renderOptions.width = Math.ceil(bounds.width);
             renderOptions.height = Math.ceil(bounds.height);
-            if (outputFormat === "pdf") clonedBoundaries = collectBoundaries(root);
+            if (outputFormat === "pdf") {
+              clonedLayout = planPdfPages({
+                width: Math.floor(renderOptions.width * scale),
+                height: Math.floor(renderOptions.height * scale)
+              }, { mode, margins, scale, targetElement: root });
+            }
           } else prepareCaptureClone(doc);
           canvas = createRenderCanvas(renderOptions, outputFormat, margins, usePng, pixelHeight);
           if (canvas) renderOptions.canvas = canvas;
@@ -636,7 +666,7 @@
       canvas = await html2canvas(capture ? document.documentElement : targetElement, renderOptions);
       job.check();
       if (!canvas.width || !canvas.height) throw new Error("导出范围为空，请重新选择");
-      return { canvas, scale, clonedBoundaries };
+      return { canvas, scale, clonedLayout };
     } catch (error) {
       if (canvas) canvas.width = 0;
       throw error;
@@ -894,7 +924,7 @@
     }
     if (limit < 0.75) throw new Error("选区过大，请缩小范围或使用 A4 页面矩形");
     job.stage("2 / 4 · 渲染选区，复杂页面可能需要更久", 30);
-    const { canvas, scale, clonedBoundaries } = await renderSelection(target, { ...settings, scale: limit });
+    const { canvas, scale, clonedLayout } = await renderSelection(target, { ...settings, mode, scale: limit });
     try {
       job.stage("3 / 4 · 编码文件", 35);
       await yieldToBrowser();
@@ -903,7 +933,7 @@
         await downloadCanvasAsImage(canvas, pdfOptions.fileName, outputFormat, job);
         return { scale, width: canvas.width, height: canvas.height };
       }
-      const layout = planPdfPages(canvas, { mode, margins, scale, targetElement: target, clonedBoundaries, capture });
+      const layout = clonedLayout ?? planPdfPages(canvas, { mode, margins, scale, targetElement: target, capture });
       if (mode !== "a4" && layout.page.format === "a4") showToast("选区超出单页尺寸上限，已切换 A4 分页");
       const writer = createPdfWriter(layout, pdfOptions);
       await writer.append(canvas);
@@ -976,29 +1006,50 @@
   }
   var pageWidth = () => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, innerWidth);
   var pageHeight = () => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, innerHeight);
-  function elementBounds(element) {
-    const rect = element.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
+  function isVisible(element) {
+    if (element.checkVisibility) {
+      return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    }
+    if (getComputedStyle(element).visibility !== "visible") return false;
+    for (let el = element; el; el = el.parentElement) {
+      if (getComputedStyle(el).opacity === "0") return false;
+    }
+    return true;
+  }
+  function clippingBox(parent) {
+    const style = getComputedStyle(parent);
+    if (style.display === "inline" || style.display === "contents" || style.overflowX === "visible" && style.overflowY === "visible") return null;
+    const clip = parent.getBoundingClientRect();
+    const sx = parent.offsetWidth ? clip.width / parent.offsetWidth : 1;
+    const sy = parent.offsetHeight ? clip.height / parent.offsetHeight : 1;
+    const left = clip.left + parent.clientLeft * sx;
+    const top = clip.top + parent.clientTop * sy;
+    return {
+      left: style.overflowX === "visible" ? -Infinity : left,
+      right: style.overflowX === "visible" ? Infinity : left + parent.clientWidth * sx,
+      top: style.overflowY === "visible" ? -Infinity : top,
+      bottom: style.overflowY === "visible" ? Infinity : top + parent.clientHeight * sy
+    };
+  }
+  function visibleBox(element, rect, clips) {
+    if (!rect.width || !rect.height || !isVisible(element)) return null;
     const box = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
     for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
       if (parent === document.documentElement) break;
-      const style = getComputedStyle(parent);
-      if (style.display === "inline" || style.display === "contents" || style.overflowX === "visible" && style.overflowY === "visible") continue;
-      const clip = parent.getBoundingClientRect();
-      const sx = clip.width / parent.offsetWidth || 1;
-      const sy = clip.height / parent.offsetHeight || 1;
-      if (style.overflowX !== "visible") {
-        const left = clip.left + parent.clientLeft * sx;
-        box.left = Math.max(left, box.left);
-        box.right = Math.min(left + parent.clientWidth * sx, box.right);
-      }
-      if (style.overflowY !== "visible") {
-        const top = clip.top + parent.clientTop * sy;
-        box.top = Math.max(top, box.top);
-        box.bottom = Math.min(top + parent.clientHeight * sy, box.bottom);
-      }
+      if (!clips.has(parent)) clips.set(parent, clippingBox(parent));
+      const clip = clips.get(parent);
+      if (!clip) continue;
+      box.left = Math.max(clip.left, box.left);
+      box.right = Math.min(clip.right, box.right);
+      box.top = Math.max(clip.top, box.top);
+      box.bottom = Math.min(clip.bottom, box.bottom);
+      if (box.right <= box.left || box.bottom <= box.top) return null;
     }
-    return pageBounds(box, scrollX, scrollY, pageWidth(), pageHeight());
+    return box;
+  }
+  function elementBounds(element) {
+    const box = visibleBox(element, element.getBoundingClientRect(), /* @__PURE__ */ new Map());
+    return box && pageBounds(box, scrollX, scrollY, pageWidth(), pageHeight());
   }
   function viewportRect(bounds) {
     return {
@@ -1009,41 +1060,46 @@
     };
   }
   var overlays = "#wos-region-adjuster,#wos-region-adjuster-panel,#wos-export-target-marker,#wos-mask-overlay,#wos-guidance-banner,#wos-pdf-floating-widget,#wos-toast-message";
-  function snapEdge(side, position, cross, corner = false) {
-    const horizontal = side === "left" || side === "right";
-    const offset = horizontal ? scrollX : scrollY;
-    const point = position - offset;
-    const seen = /* @__PURE__ */ new Set();
-    let best = null;
-    let distance = SNAP_DISTANCE;
+  function snapEdges(sides, x, y) {
     const d = SNAP_DISTANCE + 1;
-    const probes = [[point, cross], [point - d, cross], [point + d, cross]];
-    if (corner) {
-      for (const delta of [-d, d]) probes.push([point - d, cross + delta], [point + d, cross + delta]);
-    }
-    for (const [probe, perpendicular] of probes) {
-      const x = horizontal ? probe : perpendicular;
-      const y = horizontal ? perpendicular : probe;
-      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
-      for (const el of document.elementsFromPoint(x, y)) {
-        if (seen.has(el) || el === document.body || el === document.documentElement || el.closest(overlays)) continue;
-        seen.add(el);
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 8 || rect.height < 8) continue;
-        const style = getComputedStyle(el);
-        if (style.display === "inline" || style.visibility !== "visible" || style.opacity === "0") continue;
-        for (const edge of horizontal ? [rect.left, rect.right] : [rect.top, rect.bottom]) {
-          const round = side === "left" || side === "top" ? Math.floor : Math.ceil;
-          const candidate = round(edge + offset);
+    const offsets = [0, -d, d];
+    const horizontal = sides.some((side) => side === "left" || side === "right");
+    const vertical = sides.some((side) => side === "top" || side === "bottom");
+    const seen = /* @__PURE__ */ new Set();
+    const clips = /* @__PURE__ */ new Map();
+    const result = {};
+    const sx = scrollX, sy = scrollY;
+    function consider(el) {
+      if (seen.has(el) || el === document.body || el === document.documentElement) return;
+      seen.add(el);
+      if (el.closest(overlays)) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 8 || rect.height < 8) return;
+      if (getComputedStyle(el).display === "inline") return;
+      const box = visibleBox(el, rect, clips);
+      if (!box) return;
+      for (const side of sides) {
+        const isX = side === "left" || side === "right";
+        const position = isX ? x : y;
+        const round = side === "left" || side === "top" ? Math.floor : Math.ceil;
+        for (const edge of isX ? [box.left, box.right] : [box.top, box.bottom]) {
+          const candidate = round(edge + (isX ? sx : sy));
           const gap = Math.abs(candidate - position);
-          if (gap <= SNAP_DISTANCE && (best === null || gap < distance)) {
-            best = candidate;
-            distance = gap;
+          if (gap <= SNAP_DISTANCE && (result[side] == null || gap < Math.abs(result[side] - position))) {
+            result[side] = candidate;
           }
         }
       }
     }
-    return best;
+    for (const dx of horizontal ? offsets : [0]) {
+      for (const dy of vertical ? offsets : [0]) {
+        const px = x - sx + dx, py = y - sy + dy;
+        if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+        for (const el of document.elementsFromPoint(px, py)) consider(el);
+        if (sides.every((side) => result[side] === (side === "left" || side === "right" ? x : y))) return result;
+      }
+    }
+    return result;
   }
 
   // src/selection/drag.js
@@ -1072,12 +1128,13 @@
       } else {
         const snapped = [];
         const sides = state.dragging.split("-");
+        const x = Math.round(pointX), y = Math.round(pointY);
+        const raw = { left: x, right: x, top: y, bottom: y };
+        const moved = sides.some((side) => initialEdge[side] !== raw[side]);
+        const edges = moved && !bypassSnap ? snapEdges(sides, x, y) : {};
         for (const side of sides) {
-          const horizontal = side === "left" || side === "right";
-          const raw = Math.round(horizontal ? pointX : pointY);
-          const cross = horizontal ? pointY - window.scrollY : pointX - window.scrollX;
-          const edge = bypassSnap || initialEdge[side] === raw ? null : snapEdge(side, raw, cross, sides.length === 2);
-          const value = edge ?? raw;
+          const edge = initialEdge[side] === raw[side] ? null : edges[side];
+          const value = edge ?? raw[side];
           if (side === "top") state.top = Math.max(0, Math.min(value, state.bottom - MIN_SIZE));
           if (side === "bottom") state.bottom = Math.min(pHeight, Math.max(value, state.top + MIN_SIZE));
           if (side === "left") state.left = Math.max(0, Math.min(value, state.right - MIN_SIZE));
@@ -1193,7 +1250,7 @@
   function visibleContent(el) {
     if (el.closest(nonContent)) return false;
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible";
+    return rect.width > 0 && rect.height > 0 && isVisible(el);
   }
   function findSmartContentContainer() {
     const textCache = /* @__PURE__ */ new Map();
@@ -1582,8 +1639,12 @@
     let current, point, frame, expanded = false;
     const observer = new ResizeObserver(schedule);
     function hit(x, y) {
-      const el = document.elementFromPoint(x, y);
+      let el = document.elementFromPoint(x, y);
       if (!el || el.closest(ignored)) return null;
+      if (!isVisible(el)) {
+        el = document.elementsFromPoint(x, y).find((node) => !node.closest(ignored) && isVisible(node));
+        if (!el) return null;
+      }
       return el.ownerSVGElement || el;
     }
     function highlight(target) {

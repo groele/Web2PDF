@@ -144,8 +144,8 @@ async (page) => {
   check('zero-height A4 slice is rejected without hanging or losing the selection',
     await page.evaluate(() => window.capture?.width === 1 && !window.pdf && !document.querySelector('[data-action="export"]').disabled));
 
-  async function pickWithPendingImage(top) {
-    await setup(box + '<img loading="lazy" style="position:absolute;top:' + top + 'px;width:20px;height:20px">');
+  async function pickWithPendingImage(top, loading = 'lazy') {
+    await setup(box + '<img loading="' + loading + '" style="position:absolute;top:' + top + 'px;width:20px;height:20px">');
     await page.evaluate(() => {
       const img = document.querySelector('img');
       Object.defineProperty(img, 'complete', { value: false });
@@ -161,6 +161,18 @@ async (page) => {
   await exportNow();
   check('unrelated offscreen lazy image does not block the selected region',
     await page.evaluate(() => !window.waitingForImage && window.downloads.length === 1));
+
+  await pickWithPendingImage(9000, 'eager');
+  await exportNow();
+  check('unrelated pending eager image does not delay the selected region',
+    await page.evaluate(() => !window.waitingForImage && window.downloads.length === 1));
+
+  await pickWithPendingImage(10, 'eager');
+  await page.locator('[data-action="export"]').click();
+  await page.waitForFunction(() => window.waitingForImage);
+  await page.evaluate(() => document.querySelector('img').dispatchEvent(new Event('load')));
+  await page.waitForFunction(() => window.downloads.length === 1);
+  check('overlapping eager image is awaited before rendering', await page.evaluate(() => Boolean(window.capture)));
 
   await pickWithPendingImage(10);
   await page.locator('[data-action="export"]').click();

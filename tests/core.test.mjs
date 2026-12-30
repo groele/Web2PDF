@@ -6,7 +6,7 @@ import { getSafeScale, pageBatches } from '../src/core/memory.js';
 import { collectBoundaries, planPdfPages } from '../src/core/pagination.js';
 
 const margins = { top: 12, right: 10, bottom: 12, left: 10 };
-const a4 = { mode: 'a4', margins, scale: 2, clonedBoundaries: [] };
+const a4 = { mode: 'a4', margins, scale: 2, boundaries: { blocks: [], lines: [] } };
 
 test('round outwards after applying the scroll offset and clip to the page', () => {
   const rect = { left: -20.5, right: 65.25, top: -50.75, bottom: 330.5 };
@@ -35,12 +35,12 @@ test('only blocks intersecting the selected column influence pagination', () => 
         left, right, bottom, width: right - left, height: 10
       }) }))
   };
-  assert.deepEqual(collectBoundaries(root, { x: 100, y: 200, width: 210, height: 300 }), [55]);
+  assert.deepEqual(collectBoundaries(root, { x: 100, y: 200, width: 210, height: 300 }), { blocks: [55], lines: [] });
 });
 
 test('preferred boundaries never duplicate or skip a raster row', () => {
   const layout = planPdfPages({ width: 720, height: 36000 }, {
-    ...a4, clonedBoundaries: [0, -1, 500, 500, 1000, 1500, 40000]
+    ...a4, boundaries: { blocks: [0, -1, 500, 500, 1000, 1500, 40000], lines: [] }
   });
   assert.deepEqual(layout.ends.slice(0, 3), [1000, 2000, 3000]);
   let top = 0;
@@ -78,4 +78,18 @@ test('PDF stream conversion preserves every byte and limits temporary allocation
   Object.defineProperty(chunk, 'toBase64', { value: undefined });
   assert.equal(pngChunkString(chunk, fallback), expected);
   assert.equal(pngChunkString(bytes, () => 'large'), 'large');
+});
+
+test('A4 prefers a complete block, then the last interline gap, then a hard cut', () => {
+  const { ends } = planPdfPages({ width: 190, height: 900 }, {
+    ...a4, scale: 1, boundaries: { blocks: [200], lines: [250, 395, 450, 475] }
+  });
+  assert.deepEqual(ends, [200, 450, 723, 900]);
+});
+
+test('enforce the actual page limit after applying preferred breaks', () => {
+  const blocks = Array.from({ length: 1100 }, (_, i) => (i + 1) * 200);
+  assert.throws(() => planPdfPages({ width: 190, height: 220000 }, {
+    ...a4, scale: 1, boundaries: { blocks, lines: [] }
+  }), /分页过多/);
 });

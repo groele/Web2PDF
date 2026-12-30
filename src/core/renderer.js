@@ -1,4 +1,4 @@
-import { collectBoundaries } from './pagination.js';
+import { planPdfPages } from './pagination.js';
 import { createRenderCanvas, getSafeScale } from './memory.js';
 import { prepareCaptureClone } from './clone.js';
 import { createScrollCapturePlan, expandScrollCapture } from './scroll.js';
@@ -9,9 +9,11 @@ export async function waitForRenderableAssets(targetElement, capture, signal) {
   const imageTasks = Array.from(targetElement.querySelectorAll('img'))
     .filter(img => {
       if (img.complete) return false;
-      if (!capture || img.loading !== 'lazy') return true;
-      // Offscreen lazy images may never load while capture scroll is locked.
+      if (!capture) return true;
+      // A pending ad outside the crop must not consume the entire asset timeout.
+      // Keep waiting for unsized eager images that could still change layout.
       const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return img.loading !== 'lazy' && img.getClientRects().length > 0;
       const left = capture.x - window.scrollX;
       const top = capture.y - window.scrollY;
       return rect.right > left && rect.left < left + capture.width
@@ -42,8 +44,8 @@ export async function waitForRenderableAssets(targetElement, capture, signal) {
 // Yield between expensive stages. html2canvas itself cannot be interrupted safely.
 export const yieldToBrowser = () => new Promise(resolve => setTimeout(resolve, 0));
 
-export async function renderSelection(targetElement, { capture, requestedScale, scale, outputFormat, margins, usePng, job, scrollLock, fullScroll, pixelHeight }) {
-  let canvas, cloneFrame, scrollPlan, clonedBoundaries;
+export async function renderSelection(targetElement, { capture, requestedScale, scale, mode, outputFormat, margins, usePng, job, scrollLock, fullScroll, pixelHeight }) {
+  let canvas, cloneFrame, scrollPlan, clonedLayout;
   const restoreExtensionUi = hideExtensionUi();
   try {
     document.getElementById('wos-toast-message')?.remove();
@@ -76,7 +78,13 @@ export async function renderSelection(targetElement, { capture, requestedScale, 
           renderOptions.scale = scale;
           renderOptions.width = Math.ceil(bounds.width);
           renderOptions.height = Math.ceil(bounds.height);
-          if (outputFormat === 'pdf') clonedBoundaries = collectBoundaries(root);
+          if (outputFormat === 'pdf') {
+            // Measure expanded lines while the clone still has a live layout.
+            clonedLayout = planPdfPages({
+              width: Math.floor(renderOptions.width * scale),
+              height: Math.floor(renderOptions.height * scale)
+            }, { mode, margins, scale, targetElement: root });
+          }
         } else prepareCaptureClone(doc);
         canvas = createRenderCanvas(renderOptions, outputFormat, margins, usePng, pixelHeight);
         if (canvas) renderOptions.canvas = canvas;
@@ -91,7 +99,7 @@ export async function renderSelection(targetElement, { capture, requestedScale, 
 
     job.check();
     if (!canvas.width || !canvas.height) throw new Error('导出范围为空，请重新选择');
-    return { canvas, scale, clonedBoundaries };
+    return { canvas, scale, clonedLayout };
   } catch (error) {
     if (canvas) canvas.width = 0;
     throw error;

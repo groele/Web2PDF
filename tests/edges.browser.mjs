@@ -22,7 +22,8 @@ export async function runEdgeChecks(page) {
     return marker.boundingBox();
   };
   await launch(`<style>article{position:absolute;top:150.25px;left:-10.5px;width:210.75px;height:120.25px;background:green}</style>
-    <article></article>`);
+    <article></article><div style="opacity:0;position:absolute;top:175px;left:80px">
+    <div style="width:80px;height:75px"></div></div>`);
   const expected = { x: 0, y: 150, width: 201, height: 121 };
   assert.deepEqual(await hover(120, 210), expected);
   await page.mouse.click(120, 210);
@@ -43,6 +44,7 @@ export async function runEdgeChecks(page) {
   assert.deepEqual(await box(), { x: 123, y: 123, width: 250, height: 90 });
 
   await launch(`<aside style="height:100px"><h2 style="margin:0">DOI: sidebar</h2></aside><article hidden><h1>Abstract</h1></article>
+    <section style="position:absolute;top:0;opacity:0"><article><h1>DOI: invisible article</h1></article></section>
     <main style="display:flex"><article style="flex:none;width:420px;height:320px"><header><h1>DOI: article</h1></header>
     <p>Article body</p></article><aside>${'navigation '.repeat(500)}</aside></main>`, 'preview_smart');
   assert.deepEqual(await box(), await page.locator('main article').boundingBox());
@@ -77,9 +79,26 @@ export async function runEdgeChecks(page) {
   const cy = corner.y + corner.height / 2;
   await page.mouse.move(cx, cy);
   await page.mouse.down();
+  await page.evaluate(() => {
+    window.probes = 0;
+    const probe = document.elementsFromPoint.bind(document);
+    document.elementsFromPoint = (...args) => { window.probes++; return probe(...args); };
+  });
   await page.mouse.move(cx + 224, cy + 4);
+  await page.waitForFunction(() => document.querySelector('#wos-region-adjuster').dataset.snapped === 'bottom right');
+  const probes = await page.evaluate(() => window.probes);
+  assert.ok(probes > 0 && probes <= 9, 'the axes share a single probe grid');
   await page.mouse.up();
   assert.deepEqual(await box(), { x: 140, y: 140, width: 460, height: 160 }, 'snap from outside both edges');
+
+  await launch(`<style>article{margin:140px;width:240px;height:160px}
+    figure{position:absolute;left:480px;top:140px;margin:0;width:120px;height:160px;border:10px solid;overflow:hidden}
+    section{margin-left:-4px;width:120px;height:140px}</style>
+    <article></article><figure><section></section></figure>
+    <div style="opacity:0;position:absolute;top:140px;left:486px"><div style="width:100px;height:160px"></div></div>`);
+  await page.mouse.click(200, 200);
+  await drag(106);
+  assert.equal((await box()).width, 350, 'ignore transparent ancestors and snap to the visible clipped edge');
 
   await launch(`<div style="margin-top:120px;width:180px;height:140px"></div>
     <div style="margin-top:120px;width:310px;height:140px"></div>`);
@@ -89,6 +108,34 @@ export async function runEdgeChecks(page) {
   await page.mouse.click(80, 160);
   assert.deepEqual(await box(), { x: 0, y: 120, width: 310, height: 140 });
   console.log('Selection geometry, PNG dimensions, clipping, smart detection, snapping and scroll passed');
+
+  async function pdfHeights() {
+    const download = page.waitForEvent('download');
+    await page.locator('[data-action="export"]').click();
+    const parts = [];
+    for await (const chunk of await (await download).createReadStream()) parts.push(chunk);
+    const pdf = Buffer.concat(parts).toString('latin1');
+    return Array.from(pdf.matchAll(/\/Height (\d+)/g), match => Number(match[1]));
+  }
+  // A hard cut at raster row 1054 crosses the 17th line. End after 16 full lines.
+  const pdfOptions = { outputFormat: 'pdf', exportMode: 'a4' };
+  for (const tag of ['pre', 'p']) {
+    const lines = Array.from({ length: 40 }, (_, i) => `Text <b>line</b> ${i}`).join('\n');
+    const scroll = tag === 'p' ? 'overflow:auto;height:200px' : '';
+    await launch(`<style>article{width:367px;${scroll}}${tag}{white-space:pre;margin:0;font:20px/32px monospace}</style>
+      <article><${tag}>${lines}</${tag}></article>`, 'preview_smart', pdfOptions);
+    assert.equal(await page.locator('.wos-region-scroll-mode').count(), scroll ? 1 : 0);
+    const heights = await pdfHeights();
+    assert.equal(heights.length, 3);
+    assert.ok(Math.abs(heights[0] - 1024) <= 4 && Math.abs(heights[0] + heights[1] - 2048) <= 4,
+      `break between lines in ${tag}: ${heights}`);
+    assert.equal(heights.reduce((a, b) => a + b), 2560);
+  }
+  await launch(`<article style="width:367px"><div style="height:420px"></div>
+    <h2 style="height:50px;margin:0">Heading</h2><p style="height:170px;margin:0">Next paragraph</p></article>`,
+    'preview_smart', pdfOptions);
+  assert.deepEqual(await pdfHeights(), [840, 440], 'keep the heading with the following block');
+  console.log('A4 text, expanded scroll content and heading breaks passed');
 
   // 36,000 output rows exceed Chromium's single-canvas edge limit. Every
   // 500px band is an A4 page, with a unique color identifying its order.
