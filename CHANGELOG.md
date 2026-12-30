@@ -1,5 +1,21 @@
 # Changelog
 
+## v4.0.1 - 2026-12-30
+
+### Performance
+- Reuse compatible canvas PNG streams in lossless PDFs and release pixel buffers before serialization.
+- Render padded images into one canvas, skip off-selection lazy image waits and reduce repeated DOM searches.
+- Batch drag, scroll and resize events per frame. Preserve the final pointer position on release.
+
+### Fixed
+- Prevent a zero-height pagination loop on very narrow selections and give each PDF page a distinct image alias.
+- Cancel asset waits promptly, restore retry focus and display parent tags as text.
+- Report the actual encoding, PDF page count and effective scale.
+- Remove fixture-side extension code from the unpacked installation check.
+
+### Validation
+- See [release notes](docs/releases/v4.0.1.md) for timings, file size trade-offs, pixel comparisons and test limitations.
+
 ## v4.0.0 - 2026-09-14
 
 ### Fixed

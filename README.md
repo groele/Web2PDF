@@ -1,6 +1,6 @@
 # 网页区域 PDF 导出器
 
-当前版本：**v4.0.0**。Chrome / Edge 扩展，使用内置 html2canvas 与 jsPDF 在本地生成 PDF、PNG 或 JPEG。
+当前版本：**v4.0.1**。Chrome / Edge 扩展，使用内置 html2canvas 与 jsPDF 在本地生成 PDF、PNG 或 JPEG。
 
 ## 使用流程
 
@@ -19,9 +19,9 @@
 - 精细：3×，PDF 内嵌无损 PNG，适合放大查看。
 - PNG 输出始终无损；JPEG 输出始终使用 JPEG。切换预设同时更新倍率和 PDF 编码设置。
 
-导出面板显示准备、渲染、编码、下载四个阶段及实际耗时。进度条表示阶段，不是时间估计。取消按钮或 Esc 请求取消，当前渲染结束后停止后续步骤，保留选区供重试。html2canvas 内部渲染和 jsPDF 的单次编码/保存不能即时中断。
+导出面板显示准备、渲染、编码、下载四个阶段及实际耗时。PDF 编码时显示当前页和总页数，完成后显示实际倍率。进度条表示阶段，不是时间估计。取消按钮或 Esc 请求取消，当前渲染结束后停止后续步骤，保留选区供重试。html2canvas 内部渲染和 jsPDF 的单次编码/保存不能即时中断。
 
-过长页面会降低倍率；自适应 PDF 超出单页尺寸上限时改用 A4 分页。
+无损 PDF 会尽量复用浏览器生成的 PNG 压缩数据来缩短编码时间，文件大小可能增加。过长页面会降低倍率；自适应 PDF 超出单页尺寸上限时改用 A4 分页。
 
 ## 限制
 
@@ -35,7 +35,7 @@
 
 ## 回归验证
 
-`tests/export-regression.js` 是用于已连接 Playwright 浏览器的回归函数，使用内置真实渲染器，模拟扩展消息接口。先在项目目录运行 `python -m http.server 8765 --bind 127.0.0.1`，再由浏览器工具执行该文件。测试不等同于真实登录 WOS 页面及已安装扩展的端到端验收。手动侧栏示例位于 `tests/scroll-sidebar.html`。`tests/popup-regression.js` 检查预设、存储、连接重试及紧凑视口。v4.0.0 发布与验证范围见 [版本说明](docs/releases/v4.0.0.md)，历史性能边界见 [验证记录](tests/v3.6-validation.md)。
+`tests/export-regression.js` 是用于已连接 Playwright 浏览器的回归函数，使用内置真实渲染器，模拟扩展消息接口。先在项目目录运行 `python -m http.server 8765 --bind 127.0.0.1`，再由浏览器工具执行该文件。测试不等同于真实登录 WOS 页面及已安装扩展的端到端验收。手动侧栏示例位于 `tests/scroll-sidebar.html`。`tests/popup-regression.js` 检查预设、存储、连接重试及紧凑视口。v4.0.1 发布与验证范围见 [版本说明](docs/releases/v4.0.1.md)，历史性能边界见 [验证记录](tests/v3.6-validation.md)。
 
 ## 安装与更新
 

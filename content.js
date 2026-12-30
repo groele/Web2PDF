@@ -1,9 +1,9 @@
 /**
- * 网页区域 PDF 导出器 - Content Script (v4.0.0)
+ * 网页区域 PDF 导出器 - Content Script (v4.0.1)
  */
 
 (function () {
-  const CONTENT_VERSION = '4.0.0';
+  const CONTENT_VERSION = '4.0.1';
   if (window.__WOS_PDF_EXPORTER_INITIALIZED__) return;
   window.__WOS_PDF_EXPORTER_INITIALIZED__ = true;
   window.__WOS_PDF_EXPORTER_VERSION__ = CONTENT_VERSION;
