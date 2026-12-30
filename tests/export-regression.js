@@ -50,7 +50,15 @@ async (page) => {
         let textCalls = 0;
         const text = pdf.text;
         pdf.text = function(...params) { textCalls++; return text.apply(this, params); };
-        pdf.save = () => { window.pdf = { pages: pdf.getNumberOfPages(), textCalls, header: pdf.output().slice(0, 8) }; };
+        pdf.save = () => {
+          const output = pdf.output();
+          window.pdf = {
+            pages: pdf.getNumberOfPages(), textCalls, header: output.slice(0, 8),
+            images: (output.match(/\/Subtype \/Image/g) || []).length,
+            pngStreams: (output.match(/\/Predictor 15 \/Colors 3/g) || []).length,
+            jpeg: output.includes('/DCTDecode')
+          };
+        };
         return pdf;
       };
     });
@@ -92,6 +100,74 @@ async (page) => {
   await exportNow();
   state = await page.evaluate(() => window.pdf);
   check('real multipage PDF without added page numbers', state?.pages >= 2 && state?.textCalls === 0 && state?.header === '%PDF-1.3', state);
+
+  check('each lossless page embeds a separate RGB PNG stream',
+    state?.images === state?.pages && state?.pngStreams === state?.pages && state?.pages >= 2, state);
+
+  const box = '<style>body{margin:0}article{width:200px;height:100px;background:#0c0}</style><article></article>';
+  await setup(box);
+  await pick('article', { ...options, outputFormat: 'pdf', exportMode: 'adaptive' });
+  await exportNow();
+  state = await page.evaluate(() => window.pdf);
+  check('adaptive PDF reuses the lossless image stream', state?.pages === 1 && state.pngStreams === 1, state);
+
+  await setup(box);
+  await pick('article', { ...options, outputFormat: 'pdf', losslessPng: false });
+  await exportNow();
+  state = await page.evaluate(() => window.pdf);
+  check('single-page JPEG PDF retains its image encoding', state?.pages === 1 && state.jpeg && state.pngStreams === 0, state);
+
+  await setup(box);
+  await pick('article', { ...options, outputFormat: 'pdf' });
+  await page.evaluate(() => {
+    // Simulate an encoder that emits RGBA even for an opaque canvas.
+    const toBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (...args) {
+      const rgba = document.createElement('canvas');
+      rgba.width = this.width;
+      rgba.height = this.height;
+      rgba.getContext('2d').drawImage(this, 0, 0);
+      toBlob.apply(rgba, args);
+    };
+  });
+  await exportNow();
+  state = await page.evaluate(() => window.pdf);
+  check('RGBA canvas falls back to jsPDF PNG decoding', state?.images === 1 && state.pngStreams === 0 && !state.jpeg, state);
+
+  await setup(box);
+  await pick('article', { ...options, outputFormat: 'pdf', resolutionScale: 1.5,
+    margins: { top: 50, bottom: 50, left: 0, right: 0 } });
+  await page.locator('[data-size="width"]').fill('1');
+  await page.locator('[data-size="width"]').press('Enter');
+  await exportNow();
+  check('zero-height A4 slice is rejected without hanging or losing the selection',
+    await page.evaluate(() => window.capture?.width === 1 && !window.pdf && !document.querySelector('[data-action="export"]').disabled));
+
+  async function pickWithPendingImage(top) {
+    await setup(box + '<img loading="lazy" style="position:absolute;top:' + top + 'px;width:20px;height:20px">');
+    await page.evaluate(() => {
+      const img = document.querySelector('img');
+      Object.defineProperty(img, 'complete', { value: false });
+      const listen = img.addEventListener.bind(img);
+      img.addEventListener = (event, ...args) => {
+        if (event === 'load') window.waitingForImage = true;
+        listen(event, ...args);
+      };
+    });
+    await pick('article');
+  }
+  await pickWithPendingImage(9000);
+  await exportNow();
+  check('unrelated offscreen lazy image does not block the selected region',
+    await page.evaluate(() => !window.waitingForImage && window.downloads.length === 1));
+
+  await pickWithPendingImage(10);
+  await page.locator('[data-action="export"]').click();
+  await page.waitForFunction(() => window.waitingForImage);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('#wos-export-progress'), null, { timeout: 1500 });
+  check('cancel during image preparation skips the timeout and renderer',
+    await page.evaluate(() => !window.capture && !window.downloads.length && !document.querySelector('[data-action="export"]').disabled));
 
   await setup('<style>body{margin:0}article{width:600px;height:900px}h1{margin:0} .table{overflow:auto;height:100px} .table div{height:600px}</style><article><h1>Article</h1><div class="table"><div>Rows</div></div></article>');
   await pick('article');

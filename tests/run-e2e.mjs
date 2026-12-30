@@ -165,6 +165,7 @@ try {
   assert.equal(smartState.hasMoveSurface, true);
   assert.equal(smartState.hasPanel, true);
 
+  fs.mkdirSync(path.join(baseDir, 'test-output'), { recursive: true });
   // Capture screenshot of smart selection
   const snap1 = await send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(baseDir, 'test-output', 'smart-guidance-verified.png'), Buffer.from(snap1.data, 'base64'));
@@ -211,6 +212,15 @@ try {
   const snap2 = await send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(baseDir, 'test-output', 'picker-guidance-verified.png'), Buffer.from(snap2.data, 'base64'));
   console.log('Saved: picker-guidance-verified.png');
+
+  await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))");
+  const parentHint = await evaluate(`({
+    label: document.querySelector('.wos-guidance-text').textContent,
+    tag: document.querySelector('.wos-element-highlighted').tagName.toLowerCase(),
+    nested: document.querySelector('.wos-guidance-text').childElementCount
+  })`);
+  assert.ok(parentHint.label.includes('<' + parentHint.tag + '>'));
+  assert.equal(parentHint.nested, 0);
 
   ws.close();
 } catch (e) {

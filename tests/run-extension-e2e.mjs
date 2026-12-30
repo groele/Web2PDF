@@ -127,6 +127,14 @@ const server = http.createServer((request, response) => {
     return;
   }
   response.writeHead(200, { 'Content-Type': mime[path.extname(filePath)] || 'application/octet-stream' });
+  if (relative === '/tests/test-guidance.html') {
+    // Only the installed extension may supply the widget, styles and renderer.
+    const fixture = fs.readFileSync(filePath, 'utf8')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace('<link rel="stylesheet" href="../content.css">', '');
+    response.end(fixture);
+    return;
+  }
   fs.createReadStream(filePath).pipe(response);
 });
 
@@ -219,6 +227,10 @@ try {
   }, 'Installed extension did not create a PDF download', 30000);
   const downloadSize = fs.statSync(path.join(outputDir, downloadedPdf)).size;
   assert.ok(downloadSize > 512);
+  const bytes = fs.readFileSync(path.join(outputDir, downloadedPdf));
+  assert.ok(bytes.subarray(0, 5).equals(Buffer.from('%PDF-')));
+  assert.ok(bytes.includes('/Subtype /Image'));
+  assert.ok(bytes.includes('%%EOF'));
 
   await waitFor(async () => evaluate(pageClient, "!document.querySelector('#wos-region-adjuster-panel')"), 'Selection did not close after export');
   await click(pageClient, '#wos-btn-pick-export');

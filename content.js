@@ -152,10 +152,19 @@
     return Math.min(requestedScale, maxScale);
   }
 
-  async function waitForRenderableAssets(targetElement) {
+  async function waitForRenderableAssets(targetElement, capture, signal) {
     const cleanups = [];
     const imageTasks = Array.from(targetElement.querySelectorAll('img'))
-      .filter(img => !img.complete)
+      .filter(img => {
+        if (img.complete) return false;
+        if (!capture || img.loading !== 'lazy') return true;
+        // Offscreen lazy images may never load while capture scroll is locked.
+        const rect = img.getBoundingClientRect();
+        const left = capture.x - window.scrollX;
+        const top = capture.y - window.scrollY;
+        return rect.right > left && rect.left < left + capture.width
+          && rect.bottom > top && rect.top < top + capture.height;
+      })
       .map(img => new Promise(resolve => {
         img.addEventListener('load', resolve, { once: true });
         img.addEventListener('error', resolve, { once: true });
@@ -166,6 +175,10 @@
     try {
       await Promise.race([
         Promise.allSettled([fontsReady, ...imageTasks]),
+        new Promise(resolve => {
+          signal.addEventListener('abort', resolve, { once: true });
+          cleanups.push(() => signal.removeEventListener('abort', resolve));
+        }),
         new Promise(resolve => { timer = setTimeout(resolve, 2500); })
       ]);
     } finally {
@@ -280,13 +293,25 @@
       banner.setAttribute('data-html2canvas-ignore', 'true');
       document.documentElement.appendChild(banner);
     }
+    const iconNode = document.createElement('span');
+    iconNode.className = 'wos-guidance-icon';
+    const textNode = document.createElement('span');
+    textNode.className = 'wos-guidance-text';
+    const badges = document.createElement('div');
+    badges.className = 'wos-guidance-badges';
+    banner.replaceChildren(iconNode, textNode, badges);
     const renderContent = (curIcon, curText, curShortcuts) => {
-      const badgesHtml = curShortcuts.map(k => `<span class="wos-guidance-key">${k}</span>`).join('');
-      banner.innerHTML = `
-        <span class="wos-guidance-icon">${curIcon}</span>
-        <span class="wos-guidance-text">${curText}</span>
-        ${curShortcuts.length ? `<div class="wos-guidance-badges">${badgesHtml}</div>` : ''}
-      `;
+      // Dragging and scrolling repeatedly request the same guidance.
+      if (iconNode.textContent !== curIcon) iconNode.textContent = curIcon;
+      if (textNode.textContent !== curText) textNode.textContent = curText;
+      if (badges.childElementCount === curShortcuts.length &&
+          curShortcuts.every((key, i) => badges.children[i].textContent === key)) return;
+      badges.replaceChildren(...curShortcuts.map(key => {
+        const badge = document.createElement('span');
+        badge.className = 'wos-guidance-key';
+        badge.textContent = key;
+        return badge;
+      }));
     };
     renderContent(icon, text, shortcuts);
     return {
@@ -448,8 +473,11 @@
   }
 
   function expandScrollCapture(clonedDocument, root, plan) {
-    const nodes = plan.geometry.map(entry => entry.index === 0 ? root : root.querySelector(`[${plan.attribute}="${entry.index}"]`));
-    if (nodes.some(node => !node)) throw new Error('滚动区域结构已变化，请重新选择后导出');
+    const nodes = [root];
+    for (const element of root.querySelectorAll(`[${plan.attribute}]`)) {
+      nodes[Number(element.getAttribute(plan.attribute))] = element;
+    }
+    if (plan.geometry.some(entry => !nodes[entry.index])) throw new Error('滚动区域结构已变化，请重新选择后导出');
     const set = (element, property, value) => element.style.setProperty(property, value, 'important');
     set(root, 'bottom', 'auto');
     // Preserve computed content width when removing a scrollbar.
@@ -717,9 +745,13 @@
     return {
       viewport,
       restoreClone(doc) {
-        for (const position of positions.values()) {
-          const element = doc.querySelector(`[${attribute}="${position.id}"]`);
-          if (element) { element.scrollLeft = position.left; element.scrollTop = position.top; element.removeAttribute(attribute); }
+        if (!positions.size) return;
+        const byId = Array.from(positions.values());
+        for (const element of doc.querySelectorAll(`[${attribute}]`)) {
+          const position = byId[element.getAttribute(attribute)];
+          element.scrollLeft = position.left;
+          element.scrollTop = position.top;
+          element.removeAttribute(attribute);
         }
       },
       restore() {
@@ -740,6 +772,46 @@
     const blob = await new Promise(resolve => canvas.toBlob(resolve, mimeType, quality));
     if (!blob) throw new Error('无法编码图片，请缩小选区或降低倍率');
     return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  // Canvas-generated, non-interlaced RGB PNGs already contain the zlib
+  // stream PDF needs for FlateDecode with PNG prediction. Leave all other
+  // layouts (including transparency) to the bundled jsPDF decoder.
+  function useCanvasPngStream(pdf) {
+    const decode = pdf.processPNG;
+    const toBinary = pdf.__addimage__?.arrayBufferToBinaryString;
+    if (!decode || !toBinary || !pdf.decode?.FLATE_DECODE) return;
+    pdf.processPNG = function (bytes, index, alias, compression) {
+      const fallback = () => decode.call(this, bytes, index, alias, compression);
+      if (!(bytes instanceof Uint8Array) || bytes.length < 45) return fallback();
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      // jsPDF has identified the PNG signature. Check the IHDR layout.
+      if (view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452 ||
+          bytes[24] !== 8 || bytes[25] !== 2 || bytes[26] || bytes[27] || bytes[28]) return fallback();
+      const width = view.getUint32(16);
+      const height = view.getUint32(20);
+      const chunks = [];
+      for (let offset = 33; offset + 12 <= bytes.length;) {
+        const length = view.getUint32(offset);
+        const type = view.getUint32(offset + 4);
+        const end = offset + 8 + length;
+        if (end + 4 > bytes.length) return fallback();
+        if (type === 0x49444154) { // IDAT
+          chunks.push(toBinary(bytes.subarray(offset + 8, end)));
+        } else if (type === 0x49454e44 && chunks.length) { // IEND
+          return {
+            alias, index, width, height, data: chunks.join(''),
+            colorSpace: 'DeviceRGB', bitsPerComponent: 8, filter: pdf.decode.FLATE_DECODE,
+            decodeParameters: '/Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns ' + width
+          };
+        } else if (type === 0x74524e53 || !(bytes[offset + 4] & 32)) {
+          // tRNS or an unexpected critical chunk.
+          return fallback();
+        }
+        offset = end + 4;
+      }
+      return fallback();
+    };
   }
 
   function createExportJob() {
@@ -765,6 +837,7 @@
     document.addEventListener('keydown', onKey, true);
     const timer = setInterval(() => { panel.querySelector('.wos-progress-time').textContent = ((performance.now() - started) / 1000).toFixed(1) + ' s'; }, 200);
     return {
+      signal: controller.signal,
       get cancelled() { return controller.signal.aborted; },
       check() { if (controller.signal.aborted) throw new DOMException('已取消导出', 'AbortError'); },
       stage(text, progress) {
@@ -811,9 +884,10 @@
       : { top: 6, bottom: 6, left: 6, right: 6 };
     let margins = defaults;
     const usePng = options.losslessPng !== undefined ? options.losslessPng : currentLosslessPng;
-    let format = usePng ? 'PNG' : 'JPEG';
-    let mimeType = usePng ? 'image/png' : 'image/jpeg';
-    let quality = usePng ? undefined : 0.96;
+    const losslessPdf = outputFormat === 'pdf' && usePng;
+    const format = usePng ? 'PNG' : 'JPEG';
+    const mimeType = usePng ? 'image/png' : 'image/jpeg';
+    const quality = usePng ? undefined : 0.96;
 
     if (scale < 0.75) {
       showToast('⚠️ 选区过长，无法在保证清晰度的情况下安全导出；请改为分段选择', 'warning', 5000);
@@ -855,10 +929,11 @@
         const n = Number(value);
         return [edge, value === null || value === undefined || value === '' || !Number.isFinite(n) ? fallback : Math.max(0, Math.min(50, n))];
       }));
+      job.check();
       restoreExtensionUi = hideExtensionUi();
       document.getElementById('wos-toast-message')?.remove();
 
-      await waitForRenderableAssets(targetElement);
+      await waitForRenderableAssets(targetElement, capture, job.signal);
       job.check();
       if (!targetElement.isConnected) throw new Error('选中的内容已被页面移除，请重新选择');
       if (options.fullScroll) {
@@ -883,13 +958,27 @@
             expandScrollCapture(doc, root, scrollPlan);
             prepareCaptureClone(doc, root);
             const bounds = root.getBoundingClientRect();
-            clonedBoundaries = [...root.querySelectorAll('h1,h2,h3,p,li,tr,figure,section')].map(el => el.getBoundingClientRect().bottom - bounds.top).filter(y => y > 0 && y < bounds.height);
             scale = getSafeScale({ getBoundingClientRect: () => bounds, scrollWidth: bounds.width, scrollHeight: bounds.height }, requestedScale);
             if (scale < 0.75) throw new Error('滚动内容过长，请缩小范围后导出');
             renderOptions.scale = scale;
             renderOptions.width = Math.ceil(bounds.width);
             renderOptions.height = Math.ceil(bounds.height);
+            if (outputFormat === 'pdf') {
+              clonedBoundaries = [...root.querySelectorAll('h1,h2,h3,p,li,tr,figure,section')]
+                .map(el => el.getBoundingClientRect().bottom - bounds.top).filter(y => y > 0 && y < bounds.height);
+            }
           } else prepareCaptureClone(doc);
+          if (losslessPdf && renderOptions.width && renderOptions.height) {
+            // Allocate only after scroll expansion has finalized the scale.
+            // An opaque context lets Chromium emit RGB instead of RGBA PNGs.
+            canvas = document.createElement('canvas');
+            canvas.width = Math.floor(renderOptions.width * scale);
+            canvas.height = Math.floor(renderOptions.height * scale);
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            renderOptions.canvas = canvas;
+          }
         },
         windowWidth: scrollLock.viewport.width,
         windowHeight: scrollLock.viewport.height,
@@ -951,6 +1040,7 @@
         && canvas.height / scale * 25.4 / 96 + margins.top + margins.bottom <= MAX_CONTINUOUS_HEIGHT_MM;
       if (wantsAdaptive && !isAdaptive) showToast('选区超出单页尺寸上限，已切换 A4 分页', 'info', 4000);
 
+      let pdf;
       if (isAdaptive) {
         // 根据图形实际长宽等比自适应单页 PDF (以 96 DPI CSS 像素精确换算为毫米)
         const cssWidth = canvas.width / scale;
@@ -961,60 +1051,59 @@
         const pageHeightMm = contentHeightMm + margins.top + margins.bottom;
         const isLandscape = pageWidthMm > pageHeightMm;
 
-        const pdf = new JsPDFClass({
+        pdf = new JsPDFClass({
           orientation: isLandscape ? 'l' : 'p',
           unit: 'mm',
           format: [pageWidthMm, pageHeightMm]
         });
         setPdfMetadata(pdf, fileName);
 
+        if (usePng) useCanvasPngStream(pdf);
         const imgData = await encodeCanvas(canvas, mimeType, quality);
         job.check();
-        pdf.addImage(imgData, format, margins.left, margins.top, contentWidthMm, contentHeightMm, undefined, 'FAST');
-        job.stage('4 / 4 · 开始下载', 100);
-        await yieldToBrowser();
-        job.check();
-        pdf.save(fileName);
+        pdf.addImage(imgData, format, margins.left, margins.top, contentWidthMm, contentHeightMm, 'page-1', 'FAST');
       } else {
         // 标准 A4 多页分页
-        const pdf = new JsPDFClass('p', 'mm', 'a4');
+        pdf = new JsPDFClass('p', 'mm', 'a4');
         setPdfMetadata(pdf, fileName);
         const pageWidthMm = 210;
         const pageHeightMm = 297;
         const printWidthMm = pageWidthMm - margins.left - margins.right;
         const printHeightMm = pageHeightMm - margins.top - margins.bottom;
 
+        if (usePng) useCanvasPngStream(pdf);
         const pageHeightPx = Math.floor((printHeightMm * canvas.width) / printWidthMm);
-        const preferredBreaks = getPreferredPageBreaks(capture ? document.documentElement : targetElement, canvas.height, pageHeightPx, scale, capture ? capture.y : Number(options.cropTop || 0), clonedBoundaries);
+        if (pageHeightPx < 1) throw new Error('选区过窄，请增加宽度或减小上下留白');
+        const preferredBreaks = canvas.height <= pageHeightPx ? [] : getPreferredPageBreaks(
+          capture ? document.documentElement : targetElement, canvas.height, pageHeightPx,
+          scale, capture ? capture.y : Number(options.cropTop || 0), clonedBoundaries
+        );
 
-        sliceCanvas = document.createElement('canvas');
-        sliceCanvas.width = canvas.width;
-        const sliceCtx = sliceCanvas.getContext('2d');
-        sliceCtx.imageSmoothingEnabled = true;
-        sliceCtx.imageSmoothingQuality = 'high';
+        let sliceCtx;
+        if (canvas.height > pageHeightPx) {
+          sliceCanvas = document.createElement('canvas');
+          sliceCanvas.width = canvas.width;
+          sliceCtx = sliceCanvas.getContext('2d', { alpha: false });
+        }
 
         let renderedHeightPx = 0;
         let pageCount = 0;
-        let breakIndex = 0;
 
         while (renderedHeightPx < canvas.height) {
           const remainingPx = canvas.height - renderedHeightPx;
-          const preferredEnd = preferredBreaks[breakIndex];
+          const preferredEnd = preferredBreaks[pageCount];
           const currentSlicePx = Math.min(
             remainingPx,
             preferredEnd ? preferredEnd - renderedHeightPx : pageHeightPx
           );
 
-          sliceCanvas.height = currentSlicePx;
-          sliceCtx.fillStyle = '#ffffff';
-          sliceCtx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
-          sliceCtx.imageSmoothingEnabled = true;
-          sliceCtx.imageSmoothingQuality = 'high';
-          sliceCtx.drawImage(
-            canvas,
-            0, renderedHeightPx, canvas.width, currentSlicePx,
-            0, 0, canvas.width, currentSlicePx
-          );
+          if (sliceCanvas) {
+            if (sliceCanvas.height !== currentSlicePx) sliceCanvas.height = currentSlicePx;
+            sliceCtx.fillStyle = '#fff';
+            sliceCtx.fillRect(0, 0, canvas.width, currentSlicePx);
+            sliceCtx.drawImage(canvas, 0, renderedHeightPx, canvas.width, currentSlicePx,
+              0, 0, canvas.width, currentSlicePx);
+          }
 
           const currentSliceHeightMm = (currentSlicePx * printWidthMm) / canvas.width;
           if (pageCount > 0) {
@@ -1024,23 +1113,23 @@
           job.stage('3 / 4 · 正在编码第 ' + (pageCount + 1) + ' 页', 65 + 30 * renderedHeightPx / canvas.height);
           await yieldToBrowser();
           job.check();
-          const sliceData = await encodeCanvas(sliceCanvas, mimeType, quality);
+          const sliceData = await encodeCanvas(sliceCanvas || canvas, mimeType, quality);
           job.check();
-          pdf.addImage(sliceData, format, margins.left, margins.top, printWidthMm, currentSliceHeightMm, undefined, 'FAST');
+          pdf.addImage(sliceData, format, margins.left, margins.top, printWidthMm, currentSliceHeightMm, 'page-' + (pageCount + 1), 'FAST');
 
           renderedHeightPx += currentSlicePx;
           pageCount++;
-          breakIndex++;
         }
-
-        job.stage('4 / 4 · 开始下载', 100);
-        await yieldToBrowser();
-        job.check();
-        pdf.save(fileName);
-        sliceCanvas.width = 0;
-        sliceCanvas.height = 0;
       }
 
+      // jsPDF owns the encoded streams now. Drop pixel buffers before it
+      // allocates the serialized document and download blob.
+      if (sliceCanvas) sliceCanvas.width = 0;
+      canvas.width = 0;
+      job.stage('4 / 4 · 开始下载', 100);
+      await yieldToBrowser();
+      job.check();
+      pdf.save(fileName);
       showToast(`✅ ${formatUpper} 生成成功 · ${job.elapsed()} s · 已开始下载`, 'success', 3000);
       return true;
     } catch (err) {
