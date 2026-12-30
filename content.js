@@ -1816,7 +1816,7 @@
           currentScale: prefs.resolutionScale,
           losslessPng: prefs.losslessPng,
           outputFormat: prefs.outputFormat,
-          version: "4.0.1"
+          version: "4.1.0"
         });
       } else if (["preview_smart", "export_smart", "export_middle", "start_picker"].includes(request.action)) {
         reply(launch(request.action, request.options));
@@ -1831,6 +1831,6 @@
   if (!window.__WOS_PDF_EXPORTER_INITIALIZED__) {
     initialize();
     window.__WOS_PDF_EXPORTER_INITIALIZED__ = true;
-    window.__WOS_PDF_EXPORTER_VERSION__ = "4.0.1";
+    window.__WOS_PDF_EXPORTER_VERSION__ = "4.1.0";
   }
 })();

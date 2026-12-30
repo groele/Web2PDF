@@ -244,7 +244,7 @@ async (page) => {
   state = await page.evaluate(() => window.capture);
   check('intentional non-scrolling clipping remains intact', state.width === 800 && state.height === 2320, state);
   state = await page.evaluate(() => new Promise(resolve => window.message({ action: 'check_status' }, null, resolve)));
-  check('content version handshake is current', state.version === '4.0.1', state);
+  check('content version handshake is current', state.version === '4.1.0', state);
   for (const format of ['png', 'jpeg']) {
     await setup('<style>body{margin:0;background:purple}article{margin:100px;width:100px;height:100px;background:rgb(0,200,0)}</style><article></article>');
     await pick('article', { ...options, outputFormat: format, margins: { top: 1, bottom: 3, left: 2, right: 4 } });

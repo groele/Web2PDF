@@ -1,5 +1,23 @@
 # Changelog
 
+## v4.1.0 - 2026-12-30
+
+### Added
+- Snap dragged edges and corners to nearby blocks within six CSS pixels. Hold Alt to bypass snapping.
+- Render oversized A4 page rectangles in page-aligned batches and release each canvas after encoding.
+
+### Changed
+- Use native byte conversion for small PNG chunks on supported browsers with a fallback to jsPDF.
+- Split the content script into selection, export and UI modules with a reproducible local bundle.
+- Verify bundle consistency, geometry, pagination and browser downloads in CI.
+
+### Fixed
+- Share clipped, outward-rounded bounds between hover and selection and refresh hit testing after scrolling.
+- Avoid hidden and sidebar candidates during article detection and ignore unrelated columns when paginating.
+- Include image margins in the canvas budget and reject excessively narrow PDF crops early.
+
+See the [release notes](docs/releases/v4.1.0.md) for validation and capture limits.
+
 ## v4.0.1 - 2026-12-30
 
 ### Performance
