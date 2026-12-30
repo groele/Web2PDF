@@ -26,6 +26,5 @@ jobs:
       - name: Check popup, selection, rendering and PDF downloads
         run: npm run test:browser
       - name: Check unpacked extension injection and download
-        run: |
-          export WEB2PDF_BROWSER_PATH="$(node -p "require('playwright').chromium.executablePath()")"
-          node tests/run-extension-e2e.mjs
+        timeout-minutes: 2
+        run: node tests/run-extension-e2e.mjs
