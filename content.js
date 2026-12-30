@@ -57,10 +57,11 @@
       if (!textCache.has(element)) textCache.set(element, element.innerText || '');
       return textCache.get(element);
     };
-    const headings = Array.from(document.querySelectorAll('h1, h2'));
-    for (const heading of headings) {
+    for (const heading of document.querySelectorAll('h1, h2')) {
       let curr = heading;
       while (curr && curr !== document.body && curr !== document.documentElement) {
+        // An earlier heading has already checked this entire ancestor chain.
+        if (textCache.has(curr)) break;
         const text = readText(curr);
         const hasCore = text.includes('摘要') || text.includes('Abstract') || text.includes('作者') || text.includes('Authors') || text.includes('DOI');
         const hasRight = text.includes('引文网络') || text.includes('Citation Network') || text.includes('被引频次');
@@ -87,22 +88,29 @@
       '#main-content'
     ];
 
-    const semanticCandidates = Array.from(document.querySelectorAll(genericSelectors.join(',')));
-    const scoredCandidate = semanticCandidates
-      .filter(el => el instanceof HTMLElement && el.innerText.trim().length > 100)
-      .map(el => ({ el, score: getContentScore(el) }))
-      .sort((a, b) => b.score - a.score)[0];
-    if (scoredCandidate) return scoredCandidate.el;
+    let bestCandidate = null;
+    let bestScore = -Infinity;
+    for (const el of document.querySelectorAll(genericSelectors.join(','))) {
+      if (!(el instanceof HTMLElement)) continue;
+      const text = readText(el).trim();
+      if (text.length <= 100) continue;
+      const score = getContentScore(el, text);
+      if (score > bestScore) {
+        bestCandidate = el;
+        bestScore = score;
+      }
+    }
+    if (bestCandidate) return bestCandidate;
 
     // 3. 兜底方案：页面最大的内容区块
-    const allArticles = Array.from(document.querySelectorAll('div, section, article'));
+    const allArticles = document.querySelectorAll('div, section, article');
     let bestEl = null;
     let maxLen = 0;
 
     for (const el of allArticles) {
-      const len = readText(el).trim().length;
+      const text = textCache.get(el) ?? el.innerText ?? '';
+      const len = text.trim().length;
       if (len > maxLen && len < 50000) {
-        const text = readText(el);
         if (!text.includes('我的 Web of Science') && !text.includes('引文网络')) {
           maxLen = len;
           bestEl = el;
@@ -113,8 +121,7 @@
     return bestEl;
   }
 
-  function getContentScore(el) {
-    const text = (el.innerText || '').trim();
+  function getContentScore(el, text) {
     const textScore = Math.min(text.length, 18000);
     const linkText = Array.from(el.querySelectorAll('a'))
       .reduce((total, link) => total + (link.innerText || '').trim().length, 0);
@@ -140,10 +147,9 @@
     return clean ? `${clean}.pdf` : 'Academic_Document.pdf';
   }
 
-  function getSafeScale(targetElement, requestedScale) {
-    const rect = targetElement.getBoundingClientRect();
-    const cssWidth = Math.max(1, Math.ceil(targetElement.scrollWidth || rect.width));
-    const cssHeight = Math.max(1, Math.ceil(targetElement.scrollHeight || rect.height));
+  function getSafeScale({ width, height }, requestedScale) {
+    const cssWidth = Math.max(1, Math.ceil(width));
+    const cssHeight = Math.max(1, Math.ceil(height));
     const maxScale = Math.min(
       Math.sqrt(MAX_RENDER_PIXELS / (cssWidth * cssHeight)),
       MAX_CANVAS_EDGE / cssWidth,
@@ -814,6 +820,66 @@
     };
   }
 
+  // Plan against the actual raster size after safe scaling and scroll expansion.
+  // Page ends are exclusive pixel offsets, including the final row.
+  function planPdfPages(canvas, { mode, margins, scale, targetElement, clonedBoundaries, cropTop }) {
+    if (mode === 'adaptive' || mode === 'continuous') {
+      const widthMm = canvas.width / scale * 25.4 / 96;
+      const pageWidth = widthMm + margins.left + margins.right;
+      const pageHeight = canvas.height / scale * 25.4 / 96 + margins.top + margins.bottom;
+      if (Math.max(pageWidth, pageHeight) <= MAX_CONTINUOUS_HEIGHT_MM) {
+        return {
+          page: { orientation: pageWidth > pageHeight ? 'l' : 'p', unit: 'mm', format: [pageWidth, pageHeight] },
+          widthMm, ends: [canvas.height]
+        };
+      }
+      showToast('选区超出单页尺寸上限，已切换 A4 分页', 'info', 4000);
+    }
+    const widthMm = 210 - margins.left - margins.right;
+    const pageHeightPx = Math.floor((297 - margins.top - margins.bottom) * canvas.width / widthMm);
+    if (pageHeightPx < 1) throw new Error('选区过窄，请增加宽度或减小上下留白');
+    const ends = canvas.height <= pageHeightPx ? [] : getPreferredPageBreaks(
+      targetElement, canvas.height, pageHeightPx, scale, cropTop, clonedBoundaries
+    );
+    ends.push(canvas.height);
+    return { page: { orientation: 'p', unit: 'mm', format: 'a4' }, widthMm, ends };
+  }
+
+  async function encodePdfPages(canvas, { page, widthMm, ends }, { JsPDFClass, fileName, margins, usePng, job }) {
+    const pdf = new JsPDFClass(page);
+    setPdfMetadata(pdf, fileName);
+    if (usePng) useCanvasPngStream(pdf);
+    const source = ends.length === 1 ? canvas : document.createElement('canvas');
+    try {
+      let ctx;
+      if (source !== canvas) {
+        source.width = canvas.width;
+        ctx = source.getContext('2d', { alpha: false });
+      }
+      let top = 0;
+      for (const [index, end] of ends.entries()) {
+        const height = end - top;
+        job.stage(`3 / 4 · 正在编码第 ${index + 1} / ${ends.length} 页`, 65 + 30 * top / canvas.height);
+        if (source !== canvas) {
+          if (source.height !== height) source.height = height;
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, source.width, height);
+          ctx.drawImage(canvas, 0, top, canvas.width, height, 0, 0, source.width, height);
+        }
+        // toBlob already yields to the browser on every page.
+        const bytes = await encodeCanvas(source, usePng ? 'image/png' : 'image/jpeg', usePng ? undefined : 0.96);
+        job.check();
+        if (index) pdf.addPage();
+        pdf.addImage(bytes, usePng ? 'PNG' : 'JPEG', margins.left, margins.top,
+          widthMm, height * widthMm / canvas.width, 'page-' + (index + 1), 'FAST');
+        top = end;
+      }
+      return pdf;
+    } finally {
+      if (source !== canvas) source.width = 0;
+    }
+  }
+
   function createExportJob() {
     const controller = new AbortController();
     const started = performance.now();
@@ -850,7 +916,44 @@
     };
   }
 
-  async function exportElementToPdf(targetElement, options = {}) {
+  function createRenderCanvas({ width, height, scale }, outputFormat, margins, usePng) {
+    const image = outputFormat !== 'pdf';
+    const padding = edge => image ? Math.round(margins[edge] * 96 / 25.4 * scale) : 0;
+    const left = padding('left');
+    const top = padding('top');
+    const contentWidth = Math.floor(width * scale);
+    const contentHeight = Math.floor(height * scale);
+    const paddedWidth = contentWidth + left + padding('right');
+    const paddedHeight = contentHeight + top + padding('bottom');
+    if (!contentWidth || !contentHeight) throw new Error('导出范围为空，请重新选择');
+    if (paddedWidth > MAX_CANVAS_EDGE || paddedHeight > MAX_CANVAS_EDGE || paddedWidth * paddedHeight > MAX_RENDER_PIXELS) {
+      throw new Error('图片过大，请降低倍率或减小留白');
+    }
+    const padded = paddedWidth !== contentWidth || paddedHeight !== contentHeight;
+    // Let html2canvas allocate its default canvas when no customization is needed.
+    if (!padded && (image || !usePng)) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = paddedWidth;
+    canvas.height = paddedHeight;
+    // An opaque context lets Chromium emit RGB instead of RGBA PNGs.
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('画布分配失败，请降低倍率或缩小选区');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, paddedWidth, paddedHeight);
+    if (padded) {
+      // Render directly inside the margins. Clip to prevent adjacent page
+      // content from bleeding into the white border.
+      ctx.translate(left, top);
+      ctx.beginPath();
+      ctx.rect(0, 0, contentWidth, contentHeight);
+      ctx.clip();
+      ctx.beginPath();
+    }
+    return canvas;
+  }
+
+  async function exportSelection(targetElement, options = {}) {
     if (isExporting) return;
     if (!targetElement) {
       showToast('🎯 请在网页上点击想要导出的区域', 'info', 3000);
@@ -874,9 +977,9 @@
     const capture = options.captureRect;
     let scrollPlan = null;
     let clonedBoundaries = null;
-    let scale = getSafeScale(capture ? {
-      getBoundingClientRect: () => capture, scrollWidth: capture.width, scrollHeight: capture.height
-    } : targetElement, requestedScale);
+    let scale = getSafeScale(capture || {
+      width: targetElement.scrollWidth, height: targetElement.scrollHeight
+    }, requestedScale);
     const mode = options.exportMode || currentExportMode || 'a4';
     const outputFormat = ['pdf', 'png', 'jpeg'].includes(options.outputFormat) ? options.outputFormat : 'pdf';
     const defaults = outputFormat !== 'pdf' ? { top: 0, bottom: 0, left: 0, right: 0 }
@@ -884,11 +987,6 @@
       : { top: 6, bottom: 6, left: 6, right: 6 };
     let margins = defaults;
     const usePng = options.losslessPng !== undefined ? options.losslessPng : currentLosslessPng;
-    const losslessPdf = outputFormat === 'pdf' && usePng;
-    const format = usePng ? 'PNG' : 'JPEG';
-    const mimeType = usePng ? 'image/png' : 'image/jpeg';
-    const quality = usePng ? undefined : 0.96;
-
     if (scale < 0.75) {
       showToast('⚠️ 选区过长，无法在保证清晰度的情况下安全导出；请改为分段选择', 'warning', 5000);
       return;
@@ -913,7 +1011,6 @@
     let scrollLock;
     let canvas;
     let cloneFrame;
-    let sliceCanvas;
     const job = createExportJob();
     isExporting = true;
     try {
@@ -958,7 +1055,7 @@
             expandScrollCapture(doc, root, scrollPlan);
             prepareCaptureClone(doc, root);
             const bounds = root.getBoundingClientRect();
-            scale = getSafeScale({ getBoundingClientRect: () => bounds, scrollWidth: bounds.width, scrollHeight: bounds.height }, requestedScale);
+            scale = getSafeScale(bounds, requestedScale);
             if (scale < 0.75) throw new Error('滚动内容过长，请缩小范围后导出');
             renderOptions.scale = scale;
             renderOptions.width = Math.ceil(bounds.width);
@@ -968,17 +1065,8 @@
                 .map(el => el.getBoundingClientRect().bottom - bounds.top).filter(y => y > 0 && y < bounds.height);
             }
           } else prepareCaptureClone(doc);
-          if (losslessPdf && renderOptions.width && renderOptions.height) {
-            // Allocate only after scroll expansion has finalized the scale.
-            // An opaque context lets Chromium emit RGB instead of RGBA PNGs.
-            canvas = document.createElement('canvas');
-            canvas.width = Math.floor(renderOptions.width * scale);
-            canvas.height = Math.floor(renderOptions.height * scale);
-            const ctx = canvas.getContext('2d', { alpha: false });
-            ctx.fillStyle = '#fff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            renderOptions.canvas = canvas;
-          }
+          canvas = createRenderCanvas(renderOptions, outputFormat, margins, usePng);
+          if (canvas) renderOptions.canvas = canvas;
         },
         windowWidth: scrollLock.viewport.width,
         windowHeight: scrollLock.viewport.height,
@@ -993,157 +1081,40 @@
       job.check();
       if (!canvas.width || !canvas.height) throw new Error('导出范围为空，请重新选择');
 
-      const cropTopPx = Math.max(0, Math.round(Number(options.cropTop || 0) * scale));
-      const cropBottomPx = Math.min(canvas.height, Math.round(Number(options.cropBottom || (canvas.height / scale)) * scale));
-      const cropWidthPx = Math.min(canvas.width, Math.max(1, Math.round(Number(options.cropWidth ?? (canvas.width / scale)) * scale)));
-      if (cropBottomPx > cropTopPx && (cropTopPx > 0 || cropBottomPx < canvas.height || cropWidthPx < canvas.width)) {
-        const croppedCanvas = document.createElement('canvas');
-        croppedCanvas.width = cropWidthPx;
-        croppedCanvas.height = cropBottomPx - cropTopPx;
-        croppedCanvas.getContext('2d').drawImage(canvas, 0, cropTopPx, cropWidthPx, croppedCanvas.height, 0, 0, cropWidthPx, croppedCanvas.height);
-        canvas.width = 0;
-        canvas.height = 0;
-        canvas = croppedCanvas;
-      }
-
       restoreExtensionUi();
       restoreExtensionUi = () => {};
 
       const fileName = getRequestedFileName(options.fileName);
       if (outputFormat !== 'pdf') {
-        const padding = Object.fromEntries(Object.entries(margins).map(([edge, mm]) => [edge, Math.round(mm * 96 / 25.4 * scale)]));
-        if (Object.values(padding).some(value => value > 0)) {
-          const width = canvas.width + padding.left + padding.right;
-          const height = canvas.height + padding.top + padding.bottom;
-          if (width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE || width * height > MAX_RENDER_PIXELS) {
-            throw new Error('添加留白后图片过大，请降低倍率或缩小选区');
-          }
-          const padded = document.createElement('canvas');
-          padded.width = width;
-          padded.height = height;
-          const ctx = padded.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(canvas, padding.left, padding.top);
-          canvas.width = 0;
-          canvas.height = 0;
-          canvas = padded;
-        }
         await downloadCanvasAsImage(canvas, fileName, outputFormat, job);
         showToast(`✅ ${outputFormat.toUpperCase()} ${canvas.width} × ${canvas.height} px · ${scale.toFixed(2)}× · ${job.elapsed()} s · 已开始下载`, 'success', 5000);
         return true;
       }
 
-      const wantsAdaptive = mode === 'adaptive' || mode === 'continuous';
-      const isAdaptive = wantsAdaptive
-        && canvas.width / scale * 25.4 / 96 + margins.left + margins.right <= MAX_CONTINUOUS_HEIGHT_MM
-        && canvas.height / scale * 25.4 / 96 + margins.top + margins.bottom <= MAX_CONTINUOUS_HEIGHT_MM;
-      if (wantsAdaptive && !isAdaptive) showToast('选区超出单页尺寸上限，已切换 A4 分页', 'info', 4000);
-
-      let pdf;
-      if (isAdaptive) {
-        // 根据图形实际长宽等比自适应单页 PDF (以 96 DPI CSS 像素精确换算为毫米)
-        const cssWidth = canvas.width / scale;
-        const cssHeight = canvas.height / scale;
-        const contentWidthMm = (cssWidth * 25.4) / 96;
-        const contentHeightMm = (cssHeight * 25.4) / 96;
-        const pageWidthMm = contentWidthMm + margins.left + margins.right;
-        const pageHeightMm = contentHeightMm + margins.top + margins.bottom;
-        const isLandscape = pageWidthMm > pageHeightMm;
-
-        pdf = new JsPDFClass({
-          orientation: isLandscape ? 'l' : 'p',
-          unit: 'mm',
-          format: [pageWidthMm, pageHeightMm]
-        });
-        setPdfMetadata(pdf, fileName);
-
-        if (usePng) useCanvasPngStream(pdf);
-        const imgData = await encodeCanvas(canvas, mimeType, quality);
-        job.check();
-        pdf.addImage(imgData, format, margins.left, margins.top, contentWidthMm, contentHeightMm, 'page-1', 'FAST');
-      } else {
-        // 标准 A4 多页分页
-        pdf = new JsPDFClass('p', 'mm', 'a4');
-        setPdfMetadata(pdf, fileName);
-        const pageWidthMm = 210;
-        const pageHeightMm = 297;
-        const printWidthMm = pageWidthMm - margins.left - margins.right;
-        const printHeightMm = pageHeightMm - margins.top - margins.bottom;
-
-        if (usePng) useCanvasPngStream(pdf);
-        const pageHeightPx = Math.floor((printHeightMm * canvas.width) / printWidthMm);
-        if (pageHeightPx < 1) throw new Error('选区过窄，请增加宽度或减小上下留白');
-        const preferredBreaks = canvas.height <= pageHeightPx ? [] : getPreferredPageBreaks(
-          capture ? document.documentElement : targetElement, canvas.height, pageHeightPx,
-          scale, capture ? capture.y : Number(options.cropTop || 0), clonedBoundaries
-        );
-
-        let sliceCtx;
-        if (canvas.height > pageHeightPx) {
-          sliceCanvas = document.createElement('canvas');
-          sliceCanvas.width = canvas.width;
-          sliceCtx = sliceCanvas.getContext('2d', { alpha: false });
-        }
-
-        let renderedHeightPx = 0;
-        let pageCount = 0;
-
-        while (renderedHeightPx < canvas.height) {
-          const remainingPx = canvas.height - renderedHeightPx;
-          const preferredEnd = preferredBreaks[pageCount];
-          const currentSlicePx = Math.min(
-            remainingPx,
-            preferredEnd ? preferredEnd - renderedHeightPx : pageHeightPx
-          );
-
-          if (sliceCanvas) {
-            if (sliceCanvas.height !== currentSlicePx) sliceCanvas.height = currentSlicePx;
-            sliceCtx.fillStyle = '#fff';
-            sliceCtx.fillRect(0, 0, canvas.width, currentSlicePx);
-            sliceCtx.drawImage(canvas, 0, renderedHeightPx, canvas.width, currentSlicePx,
-              0, 0, canvas.width, currentSlicePx);
-          }
-
-          const currentSliceHeightMm = (currentSlicePx * printWidthMm) / canvas.width;
-          if (pageCount > 0) {
-            pdf.addPage();
-          }
-
-          job.stage('3 / 4 · 正在编码第 ' + (pageCount + 1) + ' 页', 65 + 30 * renderedHeightPx / canvas.height);
-          await yieldToBrowser();
-          job.check();
-          const sliceData = await encodeCanvas(sliceCanvas || canvas, mimeType, quality);
-          job.check();
-          pdf.addImage(sliceData, format, margins.left, margins.top, printWidthMm, currentSliceHeightMm, 'page-' + (pageCount + 1), 'FAST');
-
-          renderedHeightPx += currentSlicePx;
-          pageCount++;
-        }
-      }
-
-      // jsPDF owns the encoded streams now. Drop pixel buffers before it
-      // allocates the serialized document and download blob.
-      if (sliceCanvas) sliceCanvas.width = 0;
+      const layout = planPdfPages(canvas, {
+        mode, margins, scale, targetElement, clonedBoundaries,
+        cropTop: capture?.y ?? 0
+      });
+      const pdf = await encodePdfPages(canvas, layout, { JsPDFClass, fileName, margins, usePng, job });
+      // jsPDF owns the image data. Release the source before serialization.
       canvas.width = 0;
       job.stage('4 / 4 · 开始下载', 100);
       await yieldToBrowser();
       job.check();
       pdf.save(fileName);
-      showToast(`✅ ${formatUpper} 生成成功 · ${job.elapsed()} s · 已开始下载`, 'success', 3000);
+      showToast(`✅ PDF · ${layout.ends.length} 页 · ${scale.toFixed(2)}× · ${job.elapsed()} s · 已开始下载`, 'success', 4000);
       return true;
     } catch (err) {
       if (job.cancelled || err.name === 'AbortError') {
         showToast('已取消导出，选区已保留', 'info', 3000);
         return false;
       }
-      console.error('PDF 生成异常:', err);
+      console.error('导出异常:', err);
       showToast('❌ 生成失败: ' + (err.message || '未知错误'), 'warning', 4000);
       return false;
     } finally {
       isExporting = false;
       job.close();
-      if (sliceCanvas) { sliceCanvas.width = 0; sliceCanvas.height = 0; }
       scrollLock?.restore();
       scrollPlan?.restore();
       cloneFrame?.remove();
@@ -1274,63 +1245,51 @@
     const widthInput = panel.querySelector('[data-size="width"]');
     const heightInput = panel.querySelector('[data-size="height"]');
 
+    const handles = adjuster.querySelectorAll('.wos-region-handle, .wos-region-move-surface');
+    const resetButton = panel.querySelector('[data-action="reset-size"]');
+    const formatLabel = `${(options.outputFormat || currentOutputFormat).toUpperCase()} · ${options.resolutionScale || currentResolutionScale}×`;
+    let renderedMode;
     const render = () => {
       if (exportPending) return;
-      guidanceBanner.update(fullScroll ? '📜' : '📐', fullScroll
-        ? '将导出整个滚动容器（包括标题）· 高度为估算，文件尺寸以实际展开为准'
-        : '拖动边缘调整 · 拖动框体或方向键平移 · 聚焦手柄后方向键微调', ['Enter 导出', 'Esc 取消']);
-      panel.querySelector('[data-action="reset-size"]').disabled = fullScroll;
-      const currentWidth = state.right - state.left;
-      const currentHeight = state.bottom - state.top;
-      widthInput.disabled = heightInput.disabled = fullScroll;
-      adjuster.querySelectorAll('.wos-region-handle, .wos-region-move-surface').forEach(el => {
-        el.hidden = fullScroll;
-        el.style.display = fullScroll ? 'none' : '';
-      });
-
-      let viewRect;
-      if (fullScroll) {
-        const bounds = scrollTarget.getBoundingClientRect();
-        viewRect = { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height };
-        Object.assign(adjuster.style, {
-          left: `${bounds.left}px`,
-          top: `${bounds.top}px`,
-          width: `${bounds.width}px`,
-          height: `${bounds.height}px`
+      if (renderedMode !== fullScroll) {
+        renderedMode = fullScroll;
+        guidanceBanner.update(fullScroll ? '📜' : '📐', fullScroll
+          ? '将导出整个滚动容器（包括标题）· 高度为估算，文件尺寸以实际展开为准'
+          : '拖动边缘调整 · 拖动框体或方向键平移 · 聚焦手柄后方向键微调', ['Enter 导出', 'Esc 取消']);
+        resetButton.disabled = widthInput.disabled = heightInput.disabled = fullScroll;
+        handles.forEach(el => {
+          el.hidden = fullScroll;
+          el.style.display = fullScroll ? 'none' : '';
         });
-        widthInput.value = String(Math.round(bounds.width));
-        heightInput.value = String(Math.round(estimatedHeight));
-        hudDim.textContent = `${Math.round(bounds.width)} × 约 ${Math.round(estimatedHeight)} px`;
-        hudMeta.textContent = '完整滚动区域';
-        hud.classList.toggle('flipped', bounds.top < 42);
-        maskOverlay.update(bounds);
-      } else {
-        const top = state.top - window.scrollY;
-        const left = state.left - window.scrollX;
-        const width = Math.max(MIN_SIZE, currentWidth);
-        const height = Math.max(MIN_SIZE, currentHeight);
-        viewRect = { left, top, width, height };
-
-        adjuster.style.left = `${left}px`;
-        adjuster.style.top = `${top}px`;
-        adjuster.style.width = `${width}px`;
-        adjuster.style.height = `${height}px`;
-
-        widthInput.max = String(pageWidth() - state.left);
-        heightInput.max = String(pageHeight() - state.top);
-        if (document.activeElement !== widthInput) widthInput.value = String(Math.round(width));
-        if (document.activeElement !== heightInput) heightInput.value = String(Math.round(height));
-
-        hudDim.textContent = `${Math.round(width)} × ${Math.round(height)} px`;
-        hudMeta.textContent = `${(options.outputFormat || currentOutputFormat).toUpperCase()} · ${options.resolutionScale || currentResolutionScale}×`;
-        hud.classList.toggle('flipped', top < 42);
-
-        maskOverlay.update(viewRect);
+        hudMeta.textContent = fullScroll ? '完整滚动区域' : formatLabel;
       }
 
-      // 智能吸附操作面板定位 (跟随选区)
+      // Read layout before updating any overlay position or input values.
       const panelWidth = panel.offsetWidth || 360;
       const panelHeight = panel.offsetHeight || 44;
+      const viewRect = fullScroll ? scrollTarget.getBoundingClientRect() : {
+        left: state.left - window.scrollX, top: state.top - window.scrollY,
+        width: Math.max(MIN_SIZE, state.right - state.left),
+        height: Math.max(MIN_SIZE, state.bottom - state.top)
+      };
+      if (!fullScroll) {
+        const maxWidth = String(pageWidth() - state.left);
+        const maxHeight = String(pageHeight() - state.top);
+        if (widthInput.max !== maxWidth) widthInput.max = maxWidth;
+        if (heightInput.max !== maxHeight) heightInput.max = maxHeight;
+      }
+      const width = String(Math.round(viewRect.width));
+      const height = String(Math.round(fullScroll ? estimatedHeight : viewRect.height));
+      if (document.activeElement !== widthInput && widthInput.value !== width) widthInput.value = width;
+      if (document.activeElement !== heightInput && heightInput.value !== height) heightInput.value = height;
+      const dimensions = `${width} × ${fullScroll ? '约 ' : ''}${height} px`;
+      if (hudDim.textContent !== dimensions) hudDim.textContent = dimensions;
+      hud.classList.toggle('flipped', viewRect.top < 42);
+      Object.assign(adjuster.style, {
+        left: `${viewRect.left}px`, top: `${viewRect.top}px`,
+        width: `${viewRect.width}px`, height: `${viewRect.height}px`
+      });
+      maskOverlay.update(viewRect);
 
       let panelTop = viewRect.top + viewRect.height + 12;
       if (panelTop + panelHeight > window.innerHeight - 12) {
@@ -1385,24 +1344,36 @@
       render();
     };
 
-    const autoScroll = () => {
-      if (!state.dragging) return;
+    // Pointer, scroll and resize events share one frame. Only keep requesting
+    // frames while dragging at an edge where the document can still scroll.
+    const scheduleRender = () => {
+      if (!exportPending && !scrollFrame) scrollFrame = requestAnimationFrame(updateFrame);
+    };
+    const updateFrame = () => {
+      scrollFrame = 0;
+      if (exportPending) return;
+      if (!state.dragging) return render();
       const deltaY = pointerY < 48 ? -16 : pointerY > window.innerHeight - 48 ? 16 : 0;
       const deltaX = pointerX < 48 ? -16 : pointerX > window.innerWidth - 48 ? 16 : 0;
       if (deltaY || deltaX) {
-        window.scrollBy(deltaX, deltaY);
-        moveEdge();
+        const { scrollX, scrollY } = window;
+        window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+        if (scrollX !== window.scrollX || scrollY !== window.scrollY) scheduleRender();
       }
-      scrollFrame = requestAnimationFrame(autoScroll);
+      moveEdge();
     };
 
-    const onSelectionScroll = () => {
-      if (state.dragging) moveEdge();
-      else render();
-    };
-
-    const finishDrag = () => {
+    const finishDrag = (event) => {
+      if (event?.pointerId != null && event.pointerId !== state.pointerId) return;
       cancelAnimationFrame(scrollFrame);
+      scrollFrame = 0;
+      if (!state.dragging) return;
+      // A quick release may arrive before the scheduled pointermove frame.
+      if (event?.type === 'pointerup') {
+        pointerX = event.clientX;
+        pointerY = event.clientY;
+      }
+      moveEdge();
       state.dragging = null;
       document.body.classList.remove(
         'wos-region-resizing',
@@ -1416,18 +1387,19 @@
     };
 
     const onPointerMove = (event) => {
-      if (!state.dragging) return;
+      if (!state.dragging || event.pointerId !== state.pointerId) return;
       event.preventDefault();
       pointerX = event.clientX;
       pointerY = event.clientY;
-      moveEdge();
+      scheduleRender();
     };
 
     const startDrag = (event) => {
-      if (event.button !== 0 || fullScroll || exportPending) return;
+      if (event.button !== 0 || state.dragging || fullScroll || exportPending) return;
       event.preventDefault();
       event.stopPropagation();
       const edge = event.currentTarget.dataset.edge;
+      state.pointerId = event.pointerId;
       state.dragging = edge;
       pointerX = event.clientX;
       pointerY = event.clientY;
@@ -1446,7 +1418,7 @@
       }
 
       event.currentTarget.setPointerCapture(event.pointerId);
-      scrollFrame = requestAnimationFrame(autoScroll);
+      scheduleRender();
       document.body.classList.add('wos-region-resizing');
       if (edge === 'move') document.body.classList.add('wos-moving-region');
       else document.body.classList.add(`wos-resizing-${edge}`);
@@ -1464,8 +1436,8 @@
       maskOverlay.remove();
       guidanceBanner.remove();
       document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('scroll', onSelectionScroll, true);
-      window.removeEventListener('resize', render, true);
+      window.removeEventListener('scroll', scheduleRender, true);
+      window.removeEventListener('resize', scheduleRender, true);
       window.removeEventListener('blur', finishDrag);
     };
 
@@ -1475,6 +1447,7 @@
         showToast('原区域已被页面移除，请重选', 'warning');
         return;
       }
+      finishDrag();
       if (!fullScroll) applySize();
       const captureRect = {
         x: Math.max(0, state.left),
@@ -1486,14 +1459,13 @@
         showToast('页面范围已变化，请重新选择', 'warning');
         return;
       }
-      finishDrag();
       exportPending = true;
       panel.setAttribute('aria-busy', 'true');
       panel.querySelectorAll('button,input,select').forEach(el => { el.disabled = true; });
       let success = false;
       try {
-        success = await exportElementToPdf(fullScroll ? scrollTarget : document.documentElement, {
-          ...options, fullScroll, captureRect: fullScroll ? undefined : captureRect, cropTop: 0, cropBottom: undefined, cropWidth: undefined
+        success = await exportSelection(fullScroll ? scrollTarget : document.documentElement, {
+          ...options, fullScroll, captureRect: fullScroll ? undefined : captureRect
         });
       } finally {
         exportPending = false;
@@ -1501,7 +1473,9 @@
         else {
           panel.removeAttribute('aria-busy');
           panel.querySelectorAll('button,input,select').forEach(el => { el.disabled = false; });
+          renderedMode = undefined;
           render();
+          panel.querySelector('[data-action="export"]').focus({ preventScroll: true });
         }
       }
     };
@@ -1539,7 +1513,7 @@
       }
     };
 
-    adjuster.querySelectorAll('.wos-region-handle, .wos-region-move-surface').forEach(el => el.addEventListener('pointerdown', startDrag));
+    handles.forEach(el => el.addEventListener('pointerdown', startDrag));
 
     const applySize = () => {
       const w = Number(widthInput.value);
@@ -1582,8 +1556,8 @@
     });
 
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('scroll', onSelectionScroll, true);
-    window.addEventListener('resize', render, true);
+    window.addEventListener('scroll', scheduleRender, true);
+    window.addEventListener('resize', scheduleRender, true);
     window.addEventListener('blur', finishDrag);
     closeAdjuster = close;
     render();

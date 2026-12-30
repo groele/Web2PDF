@@ -48,7 +48,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       button.setAttribute('aria-pressed', String(selected));
     });
     $('#dpi-badge').textContent = state.scale + '× ' + ({fast:'快速',balanced:'平衡',detail:'精细'}[preset] || '自定义');
-    $('#quality-hint').textContent = state.scale === 1.5 ? '较低渲染倍率；PDF 使用 JPEG 内嵌，PNG 始终无损。' : state.scale === 2 ? '2× 的像素量为 3× 的 44%；实际耗时取决于页面复杂度。' : '更高倍率会增加渲染与编码耗时，适合需要放大查看的内容。';
+    const encoding = state.format === 'pdf' ? (state.lossless ? 'PDF 内嵌无损 PNG' : 'PDF 内嵌 JPEG')
+      : state.format === 'png' ? 'PNG 无损图片' : 'JPEG 压缩图片';
+    const detail = state.scale === 1.5 ? '渲染更快' : state.scale === 2 ? '兼顾速度与清晰度' : '放大更清晰，耗时更长';
+    $('#quality-hint').textContent = `${encoding} · ${state.scale}× ${detail}`;
+    $('.workflow-note').textContent = state.format === 'pdf'
+      ? '确认选区后导出 · PDF 为图片型文档'
+      : '确认选区后导出 · 四边留白可在高级设置中调整';
     $('#export-summary').textContent = state.format.toUpperCase() + ' · ' + (state.format === 'pdf' ? (state.mode === 'a4' ? 'A4' : '自适应') + ' · ' : '') + state.scale + '×';
     $('#page-size-hint').textContent = state.format === 'pdf' ? (state.mode === 'a4' ? 'A4 纸张' : '自适应') : '完整图片';
     const defaults = state.format !== 'pdf' ? [0,0,0,0] : state.mode === 'a4' ? [12,12,10,10] : [6,6,6,6];

@@ -38,7 +38,13 @@ async (browserPage) => {
     await page.reload();
     await page.waitForFunction(() => !document.querySelector('#btn-smart-export').disabled);
     check('fast preset survives reopening', await page.locator('[data-preset="fast"]').getAttribute('aria-pressed') === 'true');
+    await page.locator('summary').click();
+    await page.locator('#opt-lossless-png').check();
+    check('custom 1.5x lossless hint reflects the encoding', (await page.locator('#quality-hint').innerText()).includes('无损 PNG'));
+    await page.locator('summary').click();
     await page.locator('[data-format="png"]').click();
+    check('image guidance follows the selected format', (await page.locator('#quality-hint').innerText()).includes('PNG')
+      && !(await page.locator('.workflow-note').innerText()).includes('PDF'));
     check('image format hides PDF layout', await page.locator('.pdf-layout').isHidden());
     await page.locator('summary').click();
     check('image format hides PDF encoding option', await page.locator('.toggle-row').isHidden());

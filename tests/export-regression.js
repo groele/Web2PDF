@@ -21,6 +21,7 @@ async (page) => {
           canvas.width = bitmap.width; canvas.height = bitmap.height;
           const ctx = canvas.getContext('2d'); ctx.drawImage(bitmap, 0, 0); bitmap.close();
           window.encoded = { type: blob.type, width: canvas.width, height: canvas.height,
+            opposite: [...ctx.getImageData(canvas.width - 1, canvas.height - 1, 1, 1).data],
             corner: [...ctx.getImageData(0, 0, 1, 1).data], center: [...ctx.getImageData(100, 100, 1, 1).data] };
         }));
       };
@@ -245,12 +246,38 @@ async (page) => {
   state = await page.evaluate(() => new Promise(resolve => window.message({ action: 'check_status' }, null, resolve)));
   check('content version handshake is current', state.version === '4.0.0', state);
   for (const format of ['png', 'jpeg']) {
-    await setup('<style>body{margin:0}article{margin:100px;width:100px;height:100px;background:rgb(0,200,0)}</style><article></article>');
+    await setup('<style>body{margin:0;background:purple}article{margin:100px;width:100px;height:100px;background:rgb(0,200,0)}</style><article></article>');
     await pick('article', { ...options, outputFormat: format, margins: { top: 1, bottom: 3, left: 2, right: 4 } });
     await exportNow();
     state = await page.evaluate(() => window.encoded);
-    check(format + ' encoded file dimensions and independent margins', state.width === 245 && state.height === 231 && state.corner.slice(0, 3).every(n => n > 250) && state.center[1] >= 195 && state.center[0] < 5, state);
+    check(format + ' encoded file dimensions and independent margins', state.width === 245 && state.height === 231 && [state.corner, state.opposite].every(pixel => pixel.slice(0, 3).every(n => n > 250)) && state.center[1] >= 195 && state.center[0] < 5, state);
   }
+
+  await setup('<style>body{margin:0;min-height:2200px}article{margin:140px;width:240px;height:120px}</style><article></article>');
+  await pick('article');
+  const edge = await page.locator('[data-edge="right"]').boundingBox();
+  const edgeX = edge.x + edge.width / 2;
+  const edgeY = edge.y + edge.height / 2;
+  await page.mouse.move(edgeX, edgeY);
+  await page.mouse.down();
+  await page.mouse.move(edgeX + 75, edgeY, { steps: 4 });
+  await page.mouse.up();
+  check('right-edge drag commits the release point',
+    await page.locator('[data-size="width"]').inputValue() === '315');
+  const surface = await page.locator('[data-edge="move"]').boundingBox();
+  await page.mouse.move(surface.x + 80, surface.y + 60);
+  await page.mouse.down();
+  await page.mouse.move(surface.x + 80, 795);
+  await page.waitForFunction(() => window.scrollY > 32);
+  await page.mouse.up();
+  await page.waitForTimeout(80);
+  const stopped = await page.evaluate(() => window.scrollY);
+  await page.waitForTimeout(80);
+  check('edge auto-scroll stops on release and preserves dimensions',
+    await page.evaluate(y => window.scrollY === y && !document.body.classList.contains('wos-region-resizing'), stopped)
+      && await page.locator('[data-size="width"]').inputValue() === '315'
+      && await page.locator('[data-size="height"]').inputValue() === '120');
+  await page.keyboard.press('Escape');
 
   // Cooperative cancellation must never release scroll or start a download early.
   await setup(sidebar);
@@ -289,9 +316,21 @@ async (page) => {
   });
   await exportNow();
   check('encoding failure keeps retryable selection and cleans progress', await page.locator('#wos-region-adjuster-panel').count() === 1 && await page.locator('#wos-export-progress').count() === 0);
-  await page.evaluate(() => { HTMLCanvasElement.prototype.toBlob = window.realToBlob; });
+  check('failure restores keyboard focus and full-scroll control state', await page.evaluate(() =>
+    document.activeElement === document.querySelector('[data-action="export"]') &&
+    document.querySelector('[data-size="width"]').disabled && document.querySelector('[data-action="reset-size"]').disabled));
+  await page.evaluate(() => {
+    window.stages = [];
+    HTMLCanvasElement.prototype.toBlob = function (...args) {
+      window.stages.push(document.querySelector('#wos-export-progress p').textContent);
+      window.realToBlob.apply(this, args);
+    };
+  });
   await exportNow();
   check('real PDF encoding succeeds after retry', await page.evaluate(() => window.pdf?.pages > 0 && window.pdf?.header.startsWith('%PDF')));
 
+  check('page progress matches the final PDF page count', await page.evaluate(() =>
+    window.stages.length === window.pdf.pages && window.stages.every((label, i) =>
+      label.includes(`第 ${i + 1} / ${window.pdf.pages} 页`))));
   return { passed: results.filter(r => r.pass).length, total: results.length, results };
 }
