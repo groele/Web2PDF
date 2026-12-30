@@ -1,5 +1,18 @@
 # Changelog
 
+## v4.1.1 - 2026-12-30
+
+### Fixed
+- Snap to clipped edges, skip fully transparent overlays and share corner probes across both axes.
+- Prefer interline gaps in long text and code when a suitable block boundary is unavailable. Keep headings with following content where possible.
+- Check the 1,000-page limit after preferred page breaks as well as before planning.
+
+### Performance
+- Skip pending, sized images outside a page rectangle during asset preparation.
+- Skip unnecessary page-break scans for expanded scroll captures that fit on one page.
+
+See the [release notes](docs/releases/v4.1.1.md) for test cases and limitations.
+
 ## v4.1.0 - 2026-12-30
 
 ### Added
