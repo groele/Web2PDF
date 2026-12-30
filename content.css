@@ -669,3 +669,9 @@ body.wos-moving-region { cursor: move !important; }
 @media(prefers-reduced-motion:reduce){
  #wos-pdf-floating-widget,#wos-guidance-banner,#wos-region-adjuster-panel,#wos-toast-message,.wos-region-handle,#wos-export-progress *{animation:none!important;transition:none!important}
 }
+
+/* Indicate the specific edge that is aligned while resizing. */
+#wos-region-adjuster[data-snapped~="top"] { border-top-color: #008467; }
+#wos-region-adjuster[data-snapped~="right"] { border-right-color: #008467; }
+#wos-region-adjuster[data-snapped~="bottom"] { border-bottom-color: #008467; }
+#wos-region-adjuster[data-snapped~="left"] { border-left-color: #008467; }

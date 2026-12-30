@@ -1,0 +1,15 @@
+{
+  "name": "web2pdf",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check",
+    "test": "npm run check && node --test tests/*.test.mjs",
+    "test:browser": "npm run check && node tests/browser.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright": "1.62.1"
+  }
+}
